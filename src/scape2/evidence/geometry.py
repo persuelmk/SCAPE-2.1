@@ -32,25 +32,6 @@ def _bounds(left: int, right: int, strand: str) -> None:
         raise ValueError('bounds must be 1-based closed integers')
 
 
-def relative_coordinate(position: int | None, left: int, right: int,
-                        strand: str) -> int | None:
-    """No clipping: negative/out-of-region values remain meaningful evidence."""
-    _bounds(left, right, strand)
-    if position is None:
-        return None
-    if not isinstance(position, int):
-        raise ValueError('coordinate must be an integer or None')
-    return position - left + 1 if strand == '+' else right - position + 1
-
-
-def model_coordinate(position: int | None, left: int, right: int,
-                     strand: str, offset: int = 150) -> int | None:
-    if not isinstance(offset, int):
-        raise ValueError('offset must be an integer')
-    relative = relative_coordinate(position, left, right, strand)
-    return None if relative is None else relative + offset
-
-
 def genomic_coordinate(model: int | None, left: int, right: int,
                        strand: str, offset: int = 150) -> int | None:
     _bounds(left, right, strand)

@@ -4,6 +4,8 @@ import copy,math,zlib
 import numpy as np
 import pysam
 from scape2.evidence.geometry import legacy_anchor,strand_matches
+def identity_present(value):
+    return value not in (None, "", "-", ".", "NA")
 from scape2.candidates.direct import direct_pas
 from .model_selection import run_selection
 from .em import state_from_case,prepare_likelihoods,e_step
@@ -62,7 +64,10 @@ def read_evidence(case):
         cb,umi=tag(r2,cbtag),tag(r2,umitag)
         if not cb or not umi:continue
         if allowed_barcodes is not None and cb not in allowed_barcodes:continue
-        gene=tag(r2,o['gene_tag']) or region;key=(cb,gene,umi)
+        gene=tag(r2,o['gene_tag'])
+        if o.get('require_valid_bam_identity') and not all(identity_present(x) for x in (cb,umi,gene)):
+            continue
+        gene=gene or region;key=(cb,gene,umi)
         anchor=legacy_anchor(r2.reference_start,r2.reference_end,r2.cigartuples,r2.is_reverse)
         if strand=='+' and anchor>right or strand=='-' and anchor<left:continue
         start=anchor-left+1 if strand=='+' else right-anchor+1
@@ -97,7 +102,11 @@ def infer_region(case):
     region=case['region'];chrom,left,right,strand=region.split('\t')[:4];left=int(left);right=int(right);o=case['options']
     if not o.get('cache_fingerprint'):raise ValueError('cache_fingerprint is required; refusing unsafe cache reuse')
     rows,reads,relations=read_evidence(case)
-    result=dict(region=region,status=None,n=len(rows));audit=dict(input_rows=copy.deepcopy(rows),read_rows=copy.deepcopy(reads),seeds=[],model_input=None,selection=None,fitted_model=None,posterior=None,result=result)
+    audit_level=o.get('audit_level','summary')
+    result=dict(region=region,status=None,n=len(rows))
+    # Production still needs input/read rows for complete_region assembly; deep
+    # copies avoid later mutation. Extra model traces are audit-only.
+    audit=dict(input_rows=copy.deepcopy(rows),read_rows=copy.deepcopy(reads),seeds=[],model_input=None,selection=None,fitted_model=None,posterior=None,result=result,audit_level=audit_level)
     if len(reads)<o['min_reads']:
         result.update(status='too_few_reads',qc=dict(n_reads_reported=len(reads),cell_barcode_filter='none'));return audit
     direct=[r for r in rows if r['tier']=='Direct-A' and _present(r['direct_pas'])]
@@ -117,17 +126,31 @@ def infer_region(case):
     length=max(int(max(r['r2_start_model'] for r in frame)+max(r['r2_len'] for r in frame)+50),right-left+1+300,1000);minimum=min(r['r2_len'] for r in frame)
     fixed=dict(molecules=[dict(id=r['qname'],x=int(r['r2_start_model']),l=int(r['r2_len']),r=float(r['r1_len']),s=float(r['polya_len']),known_pa=float(r['pa_site_model'])) for r in frame],theta=list(range(int(minimum),length,9)),beta_grid=list(np.arange(9.,73.,9.)),theta_step=9.,min_theta=float(min(minimum,min(alpha)) if alpha else minimum),L=float(length),mu=300.,sigma=50.,max_tail=150.,tail_lengths=case['la_dis_arr'],tail_weights=case['pmf_la_dis_arr'],protected=None)
     cfg=dict(min_k=o['n_min_apa'],max_k=max(o['n_max_apa'],len(alpha)),min_pa_gap=o['min_pa_gap'],min_ws=.01,seeds=alpha,seed_weights=[s['endpoint_umi_support'] for s in seeds],competitive=True)
-    modelcase=dict(fixed=fixed,selection=cfg,numpy_seed=zlib.crc32(region.encode())&0xffffffff,python_seed=case['python_seed'],region=dict(start0=left-1,end0=right,strand=strand))
-    audit['model_input']=copy.deepcopy(modelcase)
-    dummy=dict(fixed=fixed,state=dict(ids=['PAS_0'],alpha=[fixed['theta'][0]],beta=[9.],weights=[.9,.1]));prepared=prepare_likelihoods(state_from_case(dummy).fixed)
-    try:selection=run_selection(modelcase,prepared=prepared)
+    modelcase=dict(fixed=fixed,selection=cfg,numpy_seed=zlib.crc32(region.encode())&0xffffffff,python_seed=case['python_seed'],region=dict(start0=left-1,end0=right,strand=strand),audit_level=audit_level)
+    if audit_level=='full':
+        audit['model_input']=copy.deepcopy(modelcase)
+    dummy=dict(fixed=fixed,state=dict(ids=['PAS_0'],alpha=[fixed['theta'][0]],beta=[9.],weights=[.9,.1]))
+    prepared=prepare_likelihoods(
+        state_from_case(dummy).fixed,
+        materialize_tuples=(audit_level=='full'),
+    )
+    try:selection=run_selection(modelcase,prepared=prepared,audit_level=audit_level)
     except (TypeError,ValueError):
         result['status']='inference_failed';return audit
-    audit['selection']=selection
+    if audit_level=='full':
+        audit['selection']=selection
+    else:
+        audit['selection']=dict(selected_k=selection.get('selected_k'),returned_k=selection.get('returned_k'),
+                                fallback=selection.get('fallback'),pruning=selection.get('pruning'),
+                                selected_candidate_index=selection.get('selected_candidate_index'),
+                                returned=selection.get('returned'),audit_level=audit_level)
     returned=selection['returned']
     if returned is None:result['status']='inference_failed';return audit
-    state=returned['state'];audit['fitted_model']=dict(alpha=state['alpha'],beta=state['beta'],weights=state['weights'],lb=returned['lb'],bic=returned['bic'])
-    z_full=np.asarray(e_step(state_from_case(dict(fixed=fixed,state=state)),prepared).responsibility)
+    state=returned['state'];audit['fitted_model']=dict(alpha=state['alpha'],beta=state['beta'],weights=state['weights'],lb=returned.get('lb'),bic=returned.get('bic'),iterations=returned.get('iterations'),converged=returned.get('converged'),termination=returned.get('termination'))
+    z_full=np.asarray(e_step(
+        state_from_case(dict(fixed=fixed,state=state)),prepared,
+        arrays_only=(audit_level!='full'),
+    ).responsibility)
     relative=np.asarray(state['alpha'])-150;genomic_full=left+relative-1 if strand=='+' else right-relative+1
     valid=np.where((genomic_full>=left)&(genomic_full<=right))[0];invalid=np.where((genomic_full<left)|(genomic_full>right))[0]
     if not len(valid):result['status']='no_valid_pas';return audit
@@ -155,19 +178,7 @@ def infer_region(case):
     for s in missing:
         z=np.column_stack([z[:,:-1],np.zeros(len(z)),z[:,-1]]);genomic=np.append(genomic,float(s['position']));reported=np.append(reported,float(s['position']));betas=np.append(betas,np.nan);weights=np.append(weights,0.);sources.append('R1-direct')
         a=dict(region=region,original_pas_index=None,pas_id=f"{chrom}:{s['position']}:{strand}",chrom=chrom,position=s['position'],model_position=s['position'],strand=strand,source='R1-direct',beta=np.nan,mixture_weight=0.,endpoint_umi_support=s['endpoint_umi_support'],endpoint_cell_support=s['endpoint_cell_support'],preliminary_hard_umi_support=0,preliminary_expected_umi_support=0.,protected_r1=True,assignment_interval_start=s['interval_start'],assignment_interval_end=s['interval_end'],candidate_status='retained',prune_reason='protected_r1_rescue');retained.append(a);components.append(a)
-    membership=[];noise_index=len(genomic)
-    for i,row in enumerate(frame):
-        best=int(np.argmax(z[i]));prob=float(z[i,best]);reason='';ordered=np.sort(z[i])[::-1];margin=float(ordered[0]-ordered[1]) if len(ordered)>1 else float(ordered[0])
-        if row['tier']!='R2-only' and _present(row['direct_pas']):
-            eligible=[k for k,(source,a) in enumerate(zip(sources,retained)) if source=='R1-direct' and a.get('assignment_interval_start') is not None and a.get('assignment_interval_end') is not None and float(a['assignment_interval_start'])<=float(row['direct_pas'])<=float(a['assignment_interval_end'])]
-            rule='r1_cdf_valley_interval';assigned=bool(eligible)
-            if eligible:best=min(eligible,key=lambda k:abs(float(row['direct_pas'])-reported[k]));prob=float(z[i,best])
-            else:reason='no_cdf_pas_interval'
-        elif row['tier']=='R2-only' and o['assignment_mode']=='high-confidence':
-            assigned=best<noise_index and prob>=o['min_posterior'] and margin>=o.get('min_posterior_margin',.2);rule='r2_posterior_and_margin'
-            if best<noise_index and not assigned:reason='ambiguous_r2_assignment'
-        else:assigned=best<noise_index;rule='r1_interval' if row['tier']!='R2-only' else 'argmax_pas'
-        membership.append(dict(row,pas_id=f'{chrom}:{round(reported[best])}:{strand}' if assigned else 'UNASSIGNED',posterior=prob,noise_posterior=float(z[i,noise_index]),assignment='assigned' if assigned else 'unassigned',assignment_rule=rule,unassigned_reason=reason))
+    noise_index=len(genomic)
     candidates=[]
     for k,(pos,beta,source,weight,a) in enumerate(zip(reported,betas,sources,weights,retained)):
         candidates.append(dict(region=region,pas_index=k,pas_id=f'{chrom}:{round(pos)}:{strand}',chrom=chrom,position=round(pos),strand=strand,model_position=a['model_position'],source=source,beta=float(beta),mixture_weight=float(weight),direct_support=a['endpoint_umi_support'],**{key:a[key] for key in ('endpoint_umi_support','endpoint_cell_support','preliminary_hard_umi_support','preliminary_expected_umi_support')}))
@@ -175,6 +186,9 @@ def infer_region(case):
     for s in seeds:
         distance=float(np.min(abs(reported-s['position']))) if len(reported) else math.nan
         seed_audit.append(dict(region=region,**s,nearest_retained_pas_distance=distance,seed_status='retained_or_merged' if distance<=o['merge_distance'] else 'model_pruned'))
-    result.update(status='ok',candidates=candidates,molecules=membership,all_candidates=components,seed_audit=seed_audit)
-    audit['posterior']=dict(full=z_full.tolist(),retained=z.tolist(),row_keys=[[r['cb'],r['gene'],r['umi'],r['qname']] for r in frame],column_ids=[c['pas_id'] for c in candidates]+['NOISE'],valid_component_indices=valid.tolist(),invalid_component_indices=invalid.tolist(),kept_component_indices=keep,noise_index=noise_index)
+    result.update(status='ok',candidates=candidates,molecules=frame,all_candidates=components,seed_audit=seed_audit)
+    posterior=dict(retained=z.tolist(),row_keys=[[r['cb'],r['gene'],r['umi'],r['qname']] for r in frame],column_ids=[c['pas_id'] for c in candidates]+['NOISE'],valid_component_indices=valid.tolist(),invalid_component_indices=invalid.tolist(),kept_component_indices=keep,noise_index=noise_index)
+    if audit_level=='full':
+        posterior['full']=z_full.tolist()
+    audit['posterior']=posterior
     return audit

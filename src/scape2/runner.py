@@ -3,6 +3,7 @@
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import gc
 import gzip
 import hashlib
 import json
@@ -13,7 +14,12 @@ import zlib
 
 from . import __version__
 from .config import validate
-from .quantify.output import quantify_region, write_outputs
+from .quantify.output import (
+    quantify_region,
+    write_outputs,
+    write_outputs_from_shards,
+    write_region_shard,
+)
 
 
 @dataclass(frozen=True)
@@ -72,10 +78,56 @@ def fingerprint(inputs, options, regions):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(), payload
 
 
+def region_span(region: str) -> int:
+    """Genomic span in bp from a chrom/start/end/strand region line."""
+    _chrom, start, end, _strand = region.split("\t")[:4]
+    return max(1, int(end) - int(start))
+
+
+def region_cost(region: str, options: dict | None = None) -> int:
+    """Cheap pre-BAM cost proxy: span × K-grid factor (larger first on multi-core).
+
+    Does not open BAMs or change scientific defaults; only affects submit order.
+    """
+    options = options or {}
+    kmax = max(1, int(options.get("n_max_apa", 5)))
+    # Model selection runs up to 5 trials × descending K; amplify by K^2.
+    return region_span(region) * (1 + kmax * kmax)
+
+
+def schedule_cases(cases, options, *, enabled: bool | None = None):
+    """Return (execution_order, original_order). Heavy regions first when enabled."""
+    original = list(cases)
+    use = bool(options.get("schedule_by_cost", True) if enabled is None else enabled)
+    if not use or len(original) <= 1:
+        return original, original
+    ranked = sorted(
+        original,
+        key=lambda c: (-region_cost(c["region"], options), c["case_id"]),
+    )
+    return ranked, original
+
+
 def _run(case):
+    """Quantify one region; optionally spill to a shard and drop the payload."""
     started = time.perf_counter()
     result = quantify_region(case)
-    return result, time.perf_counter() - started
+    elapsed = time.perf_counter() - started
+    shard_path = case.get("shard_path")
+    if shard_path:
+        write_region_shard(result, shard_path)
+        meta = {
+            "case_id": case["case_id"],
+            "region": case["region"],
+            "status": result["status"],
+            "n": result.get("n", 0),
+            "shard_path": shard_path,
+            "cost": case.get("cost"),
+        }
+        del result
+        gc.collect()
+        return meta, elapsed
+    return result, elapsed
 
 
 def run(inputs, outdir, options, cores=1, seed=0):
@@ -94,37 +146,65 @@ def run(inputs, outdir, options, cores=1, seed=0):
     options["cache_fingerprint"] = digest
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=False)
+    stream = bool(options.get("stream_regions", True))
+    schedule = bool(options.get("schedule_by_cost", True))
+    shard_dir = outdir / "_shards" if stream else None
+    if shard_dir is not None:
+        shard_dir.mkdir(parents=True, exist_ok=False)
     started = datetime.now(timezone.utc).isoformat()
-    cases = [
-        {
-            "case_id": f"region_{i:06d}", "region": region,
+    cases = []
+    for i, region in enumerate(regions, 1):
+        case_id = f"region_{i:06d}"
+        case = {
+            "case_id": case_id, "region": region,
             "bam_r1": str(inputs.bam_r1), "bam_r2": str(inputs.bam_r2),
             "tag": inputs.tag, "la_dis_arr": None, "pmf_la_dis_arr": None,
             "python_seed": (zlib.crc32(region.encode("utf-8")) + seed) & 0xffffffff,
             "options": options,
             "allowed_barcodes": allowed_barcodes,
+            "cost": region_cost(region, options),
         }
-        for i, region in enumerate(regions, 1)
-    ]
+        if stream:
+            case["shard_path"] = str(shard_dir / f"{case_id}.pkl.gz")
+        cases.append(case)
+    # Multi-core: submit expensive regions first. Always merge/report in file order.
+    exec_cases, ordered_cases = schedule_cases(cases, options, enabled=schedule and cores > 1)
     tick = time.perf_counter()
     if cores == 1:
-        completed = [_run(case) for case in cases]
+        completed = [_run(case) for case in exec_cases]
     else:
         with ProcessPoolExecutor(max_workers=cores) as pool:
-            completed = list(pool.map(_run, cases))
-    results = [item[0] for item in completed]
-    summary = write_outputs(results, outdir, options["assignment_mode"])
-    timings = [
-        {"case_id": case["case_id"], "region": case["region"], "seconds": elapsed,
-         "status": result["status"]}
-        for case, (result, elapsed) in zip(cases, completed)
-    ]
+            completed = list(pool.map(_run, exec_cases))
+    by_id = {exec_cases[i]["case_id"]: completed[i] for i in range(len(exec_cases))}
+    if stream:
+        shard_paths = [case["shard_path"] for case in ordered_cases]
+        summary = write_outputs_from_shards(shard_paths, outdir, options["assignment_mode"], cleanup=True)
+        timings = []
+        for case in ordered_cases:
+            meta, elapsed = by_id[case["case_id"]]
+            timings.append({
+                "case_id": case["case_id"], "region": case["region"], "seconds": elapsed,
+                "status": meta["status"], "cost": case.get("cost"),
+            })
+    else:
+        results = [by_id[case["case_id"]][0] for case in ordered_cases]
+        summary = write_outputs(results, outdir, options["assignment_mode"])
+        timings = []
+        for case in ordered_cases:
+            result, elapsed = by_id[case["case_id"]]
+            timings.append({
+                "case_id": case["case_id"], "region": case["region"], "seconds": elapsed,
+                "status": result["status"], "cost": case.get("cost"),
+            })
     wall = time.perf_counter() - tick
     run_record = {
         "schema_version": 1, "scape2_version": __version__, "started_utc": started,
         "wall_seconds": wall, "cores": cores, "seed": seed,
         "python": platform.python_version(), "platform": platform.platform(),
         "fingerprint": digest, "input_manifest": manifest, "summary": summary,
+        "stream_regions": stream,
+        "schedule_by_cost": schedule and cores > 1,
+        "execution_order": [c["case_id"] for c in exec_cases],
     }
     (outdir / "run_record.json").write_text(json.dumps(run_record, indent=2) + "\n")
     (outdir / "region_timing.json").write_text(json.dumps(timings, indent=2) + "\n")

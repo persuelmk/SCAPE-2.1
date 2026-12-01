@@ -4,9 +4,13 @@ Date: 2026-10-13
 
 Host: `TS700-E9-3102`
 
-SCAPE2 commit tested: `011a5e0`
+SCAPE2 base commit: `34d2ca4` plus uncommitted P0–P6 optimizations
+(M-step C1, likelihood prep C1, audit summary, region shards, cost scheduling,
+array-only production `summary` path, single-pass E-step / Numba weights).
 
 Reference: frozen `SCAPE-v2.1` commit `e43a33159203c89e9db7c348749d864c1a6b9883`
+
+Python: 3.13.9 · NumPy 2.1.3 · pysam 0.23.3
 
 ## Test data
 
@@ -19,11 +23,12 @@ Reference: frozen `SCAPE-v2.1` commit `e43a33159203c89e9db7c348749d864c1a6b9883`
 
 ## Result parity
 
-`scripts/compare_scape_parity.py` compared nine logical output tables. The
-comparison passed with no failed table or column. PAS chromosome, strand,
-integer coordinate, ID, source, component order, hard assignment and PAS-by-cell
-counts were exact. Mixture weights, posterior probabilities and expected usage
-passed the declared floating-point tolerance.
+`scripts/compare_scape_parity.py` compared nine logical output tables against
+`reference42_seeded`. The comparison passed with no failed table or column
+(`new42_p0p4.parity.json`). PAS chromosome, strand, integer coordinate, ID,
+source, component order, hard assignment and PAS-by-cell counts were exact.
+Mixture weights, posterior probabilities and expected usage passed the declared
+floating-point tolerance. `run_summary.json` matched exactly.
 
 The reference called 75 PAS and SCAPE2 called the same 75 PAS. Added sites: 0;
 removed sites: 0; shifted sites: 0.
@@ -65,12 +70,25 @@ All measurements used one core and identical input.
 | implementation | elapsed time | peak RSS | result parity |
 |---|---:|---:|---|
 | deterministic SCAPE-v2.1 | 1:53.34 | 540,744 kB | reference |
-| SCAPE2 strict C3 default | 16:55.79 | 942,336 kB | pass |
-| SCAPE2 experimental Numba C1 | 14:13.83 | 1,195,784 kB | pass |
+| SCAPE2 strict C3 (pre-P0) | 16:55.79 | 942,336 kB | pass |
+| SCAPE2 experimental E-step Numba C1 | 14:13.83 | 1,195,784 kB | pass |
+| SCAPE2 P0–P4 default (`new42_p0p4`) | 11:43.88 | 1,385,436 kB | pass |
+| SCAPE2 P0–P5 array-only (`new42_p5`) | 4:27.23 | 443,308 kB | pass |
+| SCAPE2 P0–P6 hot-path (`new42_p6b`) | 2:29.14 | 435,052 kB | pass |
 
-SCAPE2 currently reproduces the tested scientific outputs, but it is slower
-and uses more memory than the reference. Therefore this commit passes the
-scientific parity gate but fails the performance release gate.
+Relative to pre-P0 C3: wall **6.81× faster**, peak RSS **0.46×** (lower).
+Relative to P0–P5: wall **1.79× faster**, similar RSS.
+Relative to reference: wall **~1.32× slower**, peak RSS **0.80×** (below
+reference RSS).
+
+Evidence: `.../2026-10-13_scape2_clean_rewrite/new42_p6b.time.txt`,
+`new42_p6b.parity.json` (also prior `new42_p5.*`, `new42_p0p4.*`).
+Note: a broken `id(fixed)` grid cache briefly shipped as `new42_p6` and
+failed parity; removed before `new42_p6b`.
+
+SCAPE2 still reproduces the tested scientific outputs. P6 single-pass E-step
+and Numba weight means cut most of the remaining EM shell overhead. The
+wall-time release gate is close (~1.3× vs reference); RSS already passes.
 
 ## Reproducibility caveat
 
@@ -83,7 +101,9 @@ Two wrapped reference runs matched completely.
 ## Unit tests
 
 ```text
-4 passed in 0.30s
+P0–P6 scripted tests: mstep, likelihood prep, audit_level (incl. array-only
+prepare/EM parity), stream_regions, schedule_by_cost — all passed in this
+session. Base env pytest remains broken (missing iniconfig).
 ```
 
 ## Scope
@@ -91,3 +111,8 @@ Two wrapped reference runs matched completely.
 This establishes parity only for the stated 42-region testis panel. It is not
 yet evidence for equivalence across tissues, library protocols, tag conventions
 or pathological high-depth regions.
+
+
+## 2026-11-24 acceleration verification
+
+Deployed source: 28 tests passed (15.31 s). Final single-core CPU, four-core CPU, and hybrid CUDA each reproduce all nine decompressed scientific tables byte-for-byte plus run_summary.json. See docs/PERFORMANCE_ACCELERATION_20261124.md and performance_20261124/*.parity_exact.json.

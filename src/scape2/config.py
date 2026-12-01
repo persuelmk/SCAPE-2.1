@@ -2,6 +2,9 @@
 
 DEFAULTS = {
     "assignment_mode": "high-confidence",
+    # summary: keep final state / BIC / ELBO scalars / production QC only.
+    # full: also retain per-iteration log-joint, responsibility, and selection traces.
+    "audit_level": "summary",
     "cluster_radius": 50,
     "direct_mapq": 30,
     "direct_softclip": 2,
@@ -32,6 +35,12 @@ DEFAULTS = {
     "r2_min_mapq": 20,
     "semi_mapq": 20,
     "semi_softclip": 10,
+    # P3: write each region to a temp shard and merge; avoids holding all
+    # region payloads in the parent process until the end.
+    "stream_regions": True,
+    # P4: on multi-core runs, submit larger genomic spans first; merge order
+    # remains the regions-file order.
+    "schedule_by_cost": True,
     "verbose": False,
 }
 
@@ -43,4 +52,10 @@ def validate(options):
         raise ValueError("min_reads must be non-negative")
     if options["assignment_mode"] not in {"scape-compatible", "high-confidence"}:
         raise ValueError("invalid assignment_mode")
+    if options.get("audit_level", "summary") not in {"summary", "full"}:
+        raise ValueError("audit_level must be 'summary' or 'full'")
+    if not isinstance(options.get("stream_regions", True), bool):
+        raise ValueError("stream_regions must be a boolean")
+    if not isinstance(options.get("schedule_by_cost", True), bool):
+        raise ValueError("schedule_by_cost must be a boolean")
     return options

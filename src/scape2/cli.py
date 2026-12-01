@@ -1,68 +1,227 @@
 """Command-line interface."""
 
+import os
+
+# Prevent BLAS/OpenMP thread oversubscription across multi-process workers.
+for _env_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_var, "1")
+
 import argparse
 import json
 from pathlib import Path
+import shlex
+import shutil
 import sys
+import tempfile
+
+import pysam
 
 from . import __version__
 from .config import DEFAULTS
+from .prepare import prepare
 from .runner import Inputs, run
+
+
+def celescope_r1_options(bam_path):
+    """Recognize the STARsolo R1/R2/R1 layout with an unambiguous R1 clip."""
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        programs = bam.header.to_dict().get("PG", [])
+    clips = set()
+    for program in programs:
+        if program.get("PN") != "STAR":
+            continue
+        try:
+            tokens = shlex.split(program.get("CL", ""))
+        except ValueError:
+            return {}
+        flags = {}
+        values = []
+        for token in tokens:
+            if token.startswith("--"):
+                if token in flags:
+                    return {}
+                values = []
+                flags[token] = values
+            else:
+                values.append(token)
+        files = flags.get("--readFilesIn", [])
+        clip = flags.get("--clip5pNbases", [])
+        if (len(files) != 3 or files[0] != files[2] or files[0] == files[1]
+                or flags.get("--soloType") != ["CB_UMI_Complex"]
+                or flags.get("--soloBarcodeMate") != ["0"]
+                or flags.get("--soloStrand") != ["Reverse"]
+                or len(clip) != 2 or not clip[0].isascii() or not clip[0].isdigit()
+                or clip[1] != "0"):
+            return {}
+        clips.add(int(clip[0]))
+    if len(clips) != 1:
+        return {}
+    return {
+        "r1_known_terminal_clip": clips.pop(),
+        "r1_structure_policy": "if-present",
+        "r1_orientation": "opposite",
+        "require_valid_bam_identity": True,
+    }
+
+
+def _bam_references(bam_path: Path) -> frozenset[str]:
+    with pysam.AlignmentFile(bam_path, "rb") as bam:
+        return frozenset(bam.references)
+
+
+def _add_quantify_args(subparser):
+    region_group = subparser.add_mutually_exclusive_group(required=True)
+    region_group.add_argument("--regions", "--bed", dest="regions", type=Path,
+                              help="Precomputed 4-column 1-based regions TSV")
+    region_group.add_argument("--gtf", type=Path,
+                              help="GENCODE or Ensembl GTF(.gz); auto-extracts 3' terminal-exon regions")
+    bam_group = subparser.add_mutually_exclusive_group(required=True)
+    bam_group.add_argument("--bam", "--bam-paired", dest="bam_paired", type=Path,
+                           help="Paired-end coordinate-sorted BAM (single-BAM mode)")
+    bam_group.add_argument("--bam-r2", type=Path, help="Legacy R2 BAM (requires --bam-r1)")
+    subparser.add_argument("--bam-r1", type=Path, help="Legacy R1 BAM (used with --bam-r2)")
+    subparser.add_argument("--barcodes", type=Path, help="Optional exact CB whitelist")
+    subparser.add_argument("--out", required=True, type=Path, help="Output directory (must not exist)")
+    subparser.add_argument("--merge-gap", type=int, default=500,
+                           help="Max bp gap to merge same-strand terminal exons when using --gtf (default: 500)")
+    subparser.add_argument("--tag", default="CB,UB")
+    subparser.add_argument("--gene-tag", default=DEFAULTS["gene_tag"])
+    subparser.add_argument("--cores", type=int, default=1)
+    subparser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
+                           help="Execution device (CPU multi-core is default and recommended; cuda requires --cores 1)")
+    subparser.add_argument("--seed", type=int, default=0)
+    subparser.add_argument("--n-min-apa", type=int, default=DEFAULTS["n_min_apa"])
+    subparser.add_argument("--n-max-apa", type=int, default=DEFAULTS["n_max_apa"])
+    subparser.add_argument("--min-reads", type=int, default=DEFAULTS["min_reads"])
+    subparser.add_argument("--min-pa-gap", type=int, default=DEFAULTS["min_pa_gap"])
+    subparser.add_argument("--assignment-mode", choices=("scape-compatible", "high-confidence"),
+                           default=DEFAULTS["assignment_mode"])
+    subparser.add_argument("--min-posterior", type=float, default=DEFAULTS["min_posterior"])
+    subparser.add_argument("--min-posterior-margin", type=float, default=DEFAULTS["min_posterior_margin"])
+    subparser.add_argument("--r1-structure-policy", choices=("require", "if-present", "ignore"), default=None)
+    subparser.add_argument("--r1-structure-tag", default=DEFAULTS["r1_structure_tag"])
+    subparser.add_argument("--r1-orientation", choices=("ignore", "same", "opposite"), default=None)
+    subparser.add_argument("--audit-level", choices=("summary", "full"), default=DEFAULTS["audit_level"],
+                           help="summary keeps production fields only; full retains EM/selection traces")
+    subparser.add_argument("--stream-regions", dest="stream_regions", action="store_true", default=None,
+                           help="Write each region to a temp shard then merge (default)")
+    subparser.add_argument("--no-stream-regions", dest="stream_regions", action="store_false",
+                           help="Keep all region results in memory until the end")
+    subparser.add_argument("--schedule-by-cost", dest="schedule_by_cost", action="store_true", default=None,
+                           help="On multi-core, submit long regions first (default)")
+    subparser.add_argument("--no-schedule-by-cost", dest="schedule_by_cost", action="store_false",
+                           help="Submit regions in file order even on multi-core")
+    subparser.add_argument("--options-json", type=Path, help="Override advanced frozen options")
 
 
 def parser():
     p = argparse.ArgumentParser(prog="scape2")
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="command", required=True)
-    q = sub.add_parser("quantify", help="Call and quantify PAS from R1/R2 evidence")
-    q.add_argument("--regions", "--bed", dest="regions", required=True, type=Path)
-    group = q.add_mutually_exclusive_group(required=True)
-    group.add_argument("--bam-paired", type=Path)
-    group.add_argument("--bam-r2", type=Path)
-    q.add_argument("--bam-r1", type=Path)
-    q.add_argument("--barcodes", type=Path, help="Optional exact CB whitelist")
-    q.add_argument("--out", required=True, type=Path)
-    q.add_argument("--tag", default="CB,UB")
-    q.add_argument("--gene-tag", default=DEFAULTS["gene_tag"])
-    q.add_argument("--cores", type=int, default=1)
-    q.add_argument("--seed", type=int, default=0)
-    q.add_argument("--n-min-apa", type=int, default=DEFAULTS["n_min_apa"])
-    q.add_argument("--n-max-apa", type=int, default=DEFAULTS["n_max_apa"])
-    q.add_argument("--min-reads", type=int, default=DEFAULTS["min_reads"])
-    q.add_argument("--min-pa-gap", type=int, default=DEFAULTS["min_pa_gap"])
-    q.add_argument("--assignment-mode", choices=("scape-compatible", "high-confidence"), default=DEFAULTS["assignment_mode"])
-    q.add_argument("--min-posterior", type=float, default=DEFAULTS["min_posterior"])
-    q.add_argument("--min-posterior-margin", type=float, default=DEFAULTS["min_posterior_margin"])
-    q.add_argument("--r1-structure-policy", choices=("require", "if-present", "ignore"), default=DEFAULTS["r1_structure_policy"])
-    q.add_argument("--r1-structure-tag", default=DEFAULTS["r1_structure_tag"])
-    q.add_argument("--r1-orientation", choices=("ignore", "same", "opposite"), default=DEFAULTS["r1_orientation"])
-    q.add_argument("--options-json", type=Path, help="Override advanced frozen options")
+    prep = sub.add_parser("prepare", help="Extract SCAPE-style 3' terminal-exon regions from GTF")
+    prep.add_argument("--gtf", required=True, type=Path)
+    prep.add_argument("--out", required=True, type=Path)
+    prep.add_argument("--merge-gap", type=int, default=500,
+                      help="Max bp gap to merge same-strand terminal exons (default: 500; mito never bridges gaps)")
+    q = sub.add_parser("quantify", help="Call and quantify PAS from R1/R2 evidence (accepts --regions or --gtf)")
+    _add_quantify_args(q)
+    r = sub.add_parser("run", help="One-step workflow: prepare regions from --gtf (or use --regions) and quantify")
+    _add_quantify_args(r)
     return p
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    if args.command != "quantify":
-        return 2
+    if args.command == "prepare":
+        try:
+            n_regions = prepare(args.gtf, args.out, merge_gap=args.merge_gap)
+            print(f"scape2: wrote {n_regions} regions to {args.out}")
+            return 0
+        except (OSError, ValueError) as exc:
+            print(f"scape2: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+    if args.device == "cuda" and args.cores != 1:
+        parser().error("--device cuda currently requires --cores 1")
+    os.environ["SCAPE2_DEVICE"] = args.device
     options = dict(DEFAULTS)
+    if args.bam_paired:
+        try:
+            detected = celescope_r1_options(args.bam_paired)
+        except (OSError, ValueError) as exc:
+            print(f"scape2: could not inspect BAM header: {exc}", file=sys.stderr)
+            return 1
+        if detected:
+            print(f"scape2: BAM header specifies 3′ STARsolo with R1 clip "
+                  f"{detected['r1_known_terminal_clip']} bp; explicit options take precedence",
+                  file=sys.stderr)
+            options.update(detected)
+        else:
+            print("scape2: no unambiguous 3′ STARsolo R1 profile in BAM header; "
+                  "keeping configured R1 settings", file=sys.stderr)
     if args.options_json:
         options.update(json.loads(args.options_json.read_text()))
     for name in ("gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
                  "assignment_mode", "min_posterior", "min_posterior_margin",
-                 "r1_structure_policy", "r1_structure_tag", "r1_orientation"):
+                 "r1_structure_tag", "audit_level"):
         options[name] = getattr(args, name)
+    for name in ("r1_structure_policy", "r1_orientation"):
+        value = getattr(args, name)
+        if value is not None:
+            options[name] = value
+        elif not args.bam_paired:
+            options[name] = DEFAULTS[name]
+    if args.stream_regions is not None:
+        options["stream_regions"] = args.stream_regions
+    if args.schedule_by_cost is not None:
+        options["schedule_by_cost"] = args.schedule_by_cost
     if args.bam_paired:
         bam_r1 = bam_r2 = args.bam_paired
         options["paired_bam_mode"] = True
     else:
         if args.bam_r1 is None:
-            parser().error("--bam-r1 is required with --bam-r2; use --bam-paired for one BAM")
+            parser().error("--bam-r1 is required with --bam-r2; use --bam for one BAM")
         bam_r1, bam_r2 = args.bam_r1, args.bam_r2
+    options["execution_device"] = args.device
+
+    regions_path = args.regions
+    temp_dir = None
+    if args.gtf is not None:
+        if args.out.exists():
+            print(f"scape2: FileExistsError: {args.out}", file=sys.stderr)
+            return 1
+        try:
+            allowed_chroms = _bam_references(bam_r2)
+            temp_dir = Path(tempfile.mkdtemp(prefix="scape2_regions_"))
+            regions_path = temp_dir / "prepared_regions.tsv"
+            n_regions = prepare(
+                args.gtf,
+                regions_path,
+                merge_gap=args.merge_gap,
+                allowed_chroms=allowed_chroms,
+            )
+            print(f"scape2: prepared {n_regions} 3' regions from {args.gtf} matching BAM references",
+                  file=sys.stderr)
+        except (OSError, ValueError) as exc:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            print(f"scape2: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+
     try:
-        record = run(Inputs(args.regions, bam_r1, bam_r2, args.barcodes, args.tag), args.out, options, args.cores, args.seed)
+        record = run(Inputs(regions_path, bam_r1, bam_r2, args.barcodes, args.tag),
+                     args.out, options, args.cores, args.seed)
+        if temp_dir is not None and args.out.is_dir():
+            shutil.copy2(regions_path, args.out / "prepared_regions.tsv")
     except Exception as exc:
         print(f"scape2: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    if args.device == "cuda":
+        from .quantify._mstep_cuda import METRICS
+        (args.out / "gpu_metrics.json").write_text(json.dumps(METRICS, indent=2) + "\n")
     print(json.dumps({"out": str(args.out.resolve()), "summary": record["summary"], "wall_seconds": record["wall_seconds"]}, indent=2))
     return 0
 

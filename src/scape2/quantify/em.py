@@ -1,35 +1,28 @@
-"""One E-step and one selected-component M-step; no iterative fitting API.
+"""EM primitives: likelihood preparation, E-step, M-step, and weight updates.
 
 Preserves SCAPE's supplied component order, float64 floors, beta-grid boundary
-smoothing, and pre-update bookkeeping. See the frozen EM primitive contracts.
+smoothing, and pre-update bookkeeping.
 """
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, replace
 import math
-import sys
+import os
+
+import numpy as np
+
 from scape2.likelihood.low_level import (fragment_likelihood, known_pa_likelihood,
                                         polya_prior, noise_likelihood)
 
 Matrix = tuple[tuple[float, ...], ...]
 
-def _log(value: float) -> float:
-    return math.log(value) if value > 0 else -math.inf if value == 0 else math.nan
-
-def _exp(value: float) -> float:
-    try: return math.exp(value)
-    except OverflowError: return math.inf
-
-def _divide(a: float, b: float) -> float:
-    return a / b if b != 0 else math.nan if a == 0 or math.isnan(a) else math.copysign(math.inf, a)
-
-def _max(values: tuple[float, ...] | list[float]) -> float:
-    return math.nan if any(math.isnan(v) for v in values) else max(values)
 
 def _argmax(values: list[float]) -> int:
     if not values:
         raise ValueError('empty parameter support')
     for i, value in enumerate(values):
-        if math.isnan(value): return i
+        if math.isnan(value):
+            return i
     return max(range(len(values)), key=values.__getitem__)
+
 
 @dataclass(frozen=True)
 class Molecule:
@@ -39,6 +32,7 @@ class Molecule:
     r: float | None
     s: float | None
     known_pa: float | None
+
 
 @dataclass(frozen=True)
 class FixedInputs:
@@ -58,12 +52,13 @@ class FixedInputs:
     def __post_init__(self):
         if not self.molecules or not self.theta or not self.beta_grid:
             raise ValueError('nonempty molecules and grids required')
-        if any(not math.isfinite(t) for t in self.theta) or any(b <= a for a,b in zip(self.theta,self.theta[1:])):
+        if any(not math.isfinite(t) for t in self.theta) or any(b <= a for a, b in zip(self.theta, self.theta[1:])):
             raise ValueError('theta grid must be finite, unique and increasing')
         if self.theta_step <= 0 or any(not math.isfinite(b) or b <= 0 for b in self.beta_grid) or len(set(self.beta_grid)) != len(self.beta_grid):
             raise ValueError('invalid beta grid or theta step')
         if len(self.theta) < 2 * math.ceil(3 * max(self.beta_grid) / self.theta_step):
             raise ValueError('grid too short for legacy smoothing boundary contract')
+
 
 @dataclass(frozen=True)
 class EMState:
@@ -74,20 +69,68 @@ class EMState:
     fixed: FixedInputs
 
     def __post_init__(self):
-        k=len(self.alpha)
-        if k == 0 or len(self.beta)!=k or len(self.ids)!=k or len(self.weights)!=k+1 or len(set(self.ids))!=k:
+        k = len(self.alpha)
+        if k == 0 or len(self.beta) != k or len(self.ids) != k or len(self.weights) != k + 1 or len(set(self.ids)) != k:
             raise ValueError('K PAS IDs/parameters and K+1 weights required')
         if any(a not in self.fixed.theta for a in self.alpha) or any(b not in self.fixed.beta_grid for b in self.beta):
             raise ValueError('PAS parameters require exact grid membership')
 
     def parameters(self) -> dict:
-        return {'ids':self.ids,'alpha':self.alpha,'beta':self.beta,'weights':self.weights}
+        return {'ids': self.ids, 'alpha': self.alpha, 'beta': self.beta, 'weights': self.weights}
+
 
 @dataclass(frozen=True)
 class PreparedLikelihoods:
     raw: Matrix
     cube: tuple[Matrix, ...]
     noise_log: float
+    cube_array: np.ndarray | None = None  # (n_beta, N, G) log-likelihood
+    raw_array: np.ndarray | None = None   # (N, G) probability scale
+
+
+def _cube_ndarray(prepared: PreparedLikelihoods) -> np.ndarray:
+    """Return contiguous float64 cube, building once when missing."""
+    if prepared.cube_array is not None:
+        return prepared.cube_array
+    if not prepared.cube:
+        raise ValueError('PreparedLikelihoods requires cube_array or nested cube')
+    return np.ascontiguousarray(np.asarray(prepared.cube, dtype=np.float64))
+
+
+def _selected_loglik_columns(
+    prepared: PreparedLikelihoods,
+    lookup: list[tuple[int, int]],
+    noise_log: float,
+    start: int = 0,
+    end: int | None = None,
+) -> np.ndarray:
+    """Gather N×(K+1) selected log-likelihoods from cube (+ noise column)."""
+    cube = _cube_ndarray(prepared)
+    if end is None:
+        end = cube.shape[1]
+    rows = end - start
+    k = len(lookup)
+    out = np.empty((rows, k + 1), dtype=np.float64)
+    for j, (bi, ti) in enumerate(lookup):
+        out[:, j] = cube[bi, start:end, ti]
+    out[:, k] = noise_log
+    return out
+
+
+def _attach_cube_array(raw: Matrix, cube: tuple[Matrix, ...], noise_log: float) -> PreparedLikelihoods:
+    n_beta = len(cube)
+    n = len(raw)
+    g = len(raw[0]) if n else 0
+    arr = np.empty((n_beta, n, g), dtype=np.float64)
+    for b, matrix in enumerate(cube):
+        arr[b] = np.asarray(matrix, dtype=np.float64)
+    raw_arr = np.ascontiguousarray(np.asarray(raw, dtype=np.float64))
+    return PreparedLikelihoods(
+        raw, cube, noise_log,
+        cube_array=np.ascontiguousarray(arr),
+        raw_array=raw_arr,
+    )
+
 
 @dataclass(frozen=True)
 class Bookkeeping:
@@ -95,6 +138,7 @@ class Bookkeeping:
     entropy: float
     pre_update_elbo: float | None
     elbo_error: str | None
+
 
 @dataclass(frozen=True)
 class EStepResult:
@@ -112,6 +156,7 @@ class EStepResult:
     component_ids: tuple[str, ...]
     component_present: tuple[bool, ...]
 
+
 @dataclass(frozen=True)
 class MStepResult:
     state: EMState
@@ -122,84 +167,83 @@ class MStepResult:
 
 
 def state_from_case(case: dict) -> EMState:
-    f=case['fixed']
-    fixed=FixedInputs(molecules=tuple(Molecule(**m) for m in f['molecules']),
-        theta=tuple(float(v) for v in f['theta']),beta_grid=tuple(float(v) for v in f['beta_grid']),
-        theta_step=float(f['theta_step']),min_theta=float(f['min_theta']),L=float(f['L']),
-        mu=float(f['mu']),sigma=float(f['sigma']),max_tail=float(f['max_tail']),
+    f = case['fixed']
+    fixed = FixedInputs(
+        molecules=tuple(Molecule(**m) for m in f['molecules']),
+        theta=tuple(float(v) for v in f['theta']),
+        beta_grid=tuple(float(v) for v in f['beta_grid']),
+        theta_step=float(f['theta_step']),
+        min_theta=float(f['min_theta']),
+        L=float(f['L']),
+        mu=float(f['mu']),
+        sigma=float(f['sigma']),
+        max_tail=float(f['max_tail']),
         tail_lengths=None if f['tail_lengths'] is None else tuple(f['tail_lengths']),
         tail_weights=None if f['tail_weights'] is None else tuple(f['tail_weights']),
-        protected=None if f['protected'] is None else tuple(f['protected']))
-    s=case['state']
-    return EMState(tuple(s['ids']),tuple(map(float,s['alpha'])),tuple(map(float,s['beta'])),tuple(map(float,s['weights'])),fixed)
+        protected=None if f['protected'] is None else tuple(f['protected']),
+    )
+    s = case['state']
+    return EMState(tuple(s['ids']), tuple(map(float, s['alpha'])),
+                   tuple(map(float, s['beta'])), tuple(map(float, s['weights'])), fixed)
 
 
-def _smooth(raw: Matrix, beta: float, step: float) -> Matrix:
-    scale=beta/step;half=math.ceil(3*scale);width=len(raw[0])
-    kernel=[math.exp(-.5*(t/scale)**2)/math.sqrt(2*math.pi)/scale for t in range(-half,half)]
-    total=sum(kernel);kernel=[w/total for w in kernel]
-    rows=[]
-    for row in raw:
-        values=[]
-        for column in range(width):
-            indices=list(range(column-half,column+half))
-            if column < half:
-                indices=[j for j in indices if j>=0]
-                weights=[kernel[j] for j in indices]
-                norm=sum(weights);weights=[w/norm for w in weights]
-            elif column >= width-half:
-                weights=[w for j,w in zip(indices,kernel) if j<width]
-                indices=[j for j in indices if j<width]
-                norm=sum(weights);weights=[w/norm for w in weights]
-            else:weights=kernel
-            value=sum(w*row[j] for j,w in zip(indices,weights))
-            values.append(_log(max(value,sys.float_info.min)))
-        rows.append(tuple(values))
-    return tuple(rows)
-
-
-def prepare_likelihoods_reference(fixed: FixedInputs) -> PreparedLikelihoods:
-    """Prepare supplied grids using previously validated fragment/poly(A)/noise."""
-    prior=polya_prior(fixed.tail_lengths,fixed.tail_weights);raw=[]
-    for molecule in fixed.molecules:
-        args=(molecule.x,molecule.l,molecule.r,molecule.s)
-        if molecule.known_pa is None or math.isnan(molecule.known_pa):
-            row=tuple(fragment_likelihood(*args,t,fixed.mu,fixed.sigma,prior=prior) for t in fixed.theta)
-        else:
-            nearest=min(range(len(fixed.theta)),key=lambda j:abs(fixed.theta[j]-molecule.known_pa))
-            row=tuple(known_pa_likelihood(*args,t,prior=prior) if j==nearest else 0. for j,t in enumerate(fixed.theta))
-        raw.append(row)
-    raw=tuple(raw)
-    return PreparedLikelihoods(raw,tuple(_smooth(raw,b,fixed.theta_step) for b in fixed.beta_grid),noise_likelihood(fixed.L,fixed.max_tail,log=True))
-
-
-def prepare_likelihoods(fixed: FixedInputs) -> PreparedLikelihoods:
-    """Prepare supplied grids using previously validated fragment/poly(A)/noise."""
+def prepare_likelihoods_python(fixed: FixedInputs) -> PreparedLikelihoods:
+    """Pure-Python/NumPy likelihood preparation retained for parity tests."""
     from ._likelihood_prep import smooth
-    prior=polya_prior(fixed.tail_lengths,fixed.tail_weights);raw=[]
+    prior = polya_prior(fixed.tail_lengths, fixed.tail_weights)
+    raw = []
     for molecule in fixed.molecules:
-        args=(molecule.x,molecule.l,molecule.r,molecule.s)
+        args = (molecule.x, molecule.l, molecule.r, molecule.s)
         if molecule.known_pa is None or math.isnan(molecule.known_pa):
-            row=tuple(fragment_likelihood(*args,t,fixed.mu,fixed.sigma,prior=prior) for t in fixed.theta)
+            row = tuple(fragment_likelihood(*args, t, fixed.mu, fixed.sigma, prior=prior) for t in fixed.theta)
         else:
-            nearest=min(range(len(fixed.theta)),key=lambda j:abs(fixed.theta[j]-molecule.known_pa))
-            row=tuple(known_pa_likelihood(*args,t,prior=prior) if j==nearest else 0. for j,t in enumerate(fixed.theta))
+            nearest = min(range(len(fixed.theta)), key=lambda j: abs(fixed.theta[j] - molecule.known_pa))
+            row = tuple(known_pa_likelihood(*args, t, prior=prior) if j == nearest else 0. for j, t in enumerate(fixed.theta))
         raw.append(row)
-    raw=tuple(raw)
-    return PreparedLikelihoods(raw,tuple(smooth(raw,b,fixed.theta_step) for b in fixed.beta_grid),noise_likelihood(fixed.L,fixed.max_tail,log=True))
+    raw = tuple(raw)
+    cube = tuple(smooth(raw, b, fixed.theta_step) for b in fixed.beta_grid)
+    return _attach_cube_array(raw, cube, noise_likelihood(fixed.L, fixed.max_tail, log=True))
+
+
+def prepare_likelihoods(
+    fixed: FixedInputs,
+    *,
+    implementation: str | None = None,
+    materialize_tuples: bool = True,
+) -> PreparedLikelihoods:
+    """Prepare likelihood grids; default C1 uses contiguous Numba fill+smooth."""
+    selected = 'C1' if implementation is None else implementation
+    if selected == 'python':
+        return prepare_likelihoods_python(fixed)
+    if selected != 'C1':
+        raise ValueError(f'unknown prepare_likelihoods implementation: {selected!r}')
+    from ._likelihood_prep_c1 import arrays_to_prepared, prepare_likelihood_arrays
+    raw, cube, noise = prepare_likelihood_arrays(fixed)
+    return arrays_to_prepared(raw, cube, noise, materialize_tuples=materialize_tuples)
 
 
 def _shape(state: EMState, prepared: PreparedLikelihoods) -> None:
-    n=len(state.fixed.molecules);g=len(state.fixed.theta)
-    if len(prepared.raw)!=n or any(len(row)!=g for row in prepared.raw) or len(prepared.cube)!=len(state.fixed.beta_grid):
+    n = len(state.fixed.molecules)
+    g = len(state.fixed.theta)
+    if prepared.cube_array is not None:
+        arr = prepared.cube_array
+        if arr.shape != (len(state.fixed.beta_grid), n, g):
+            raise ValueError('likelihood dimensions disagree with fixed state')
+        if prepared.raw_array is not None and prepared.raw_array.shape != (n, g):
+            raise ValueError('raw likelihood dimensions disagree with fixed state')
+        return
+    if len(prepared.raw) != n or any(len(row) != g for row in prepared.raw) or len(prepared.cube) != len(state.fixed.beta_grid):
         raise ValueError('likelihood dimensions disagree with fixed state')
-    if any(len(matrix)!=n or any(len(row)!=g for row in matrix) for matrix in prepared.cube):
+    if any(len(matrix) != n or any(len(row) != g for row in matrix) for matrix in prepared.cube):
         raise ValueError('beta likelihood matrix dimensions disagree with fixed state')
 
 
 def _immutable_shape_inputs(state: EMState, prepared: PreparedLikelihoods) -> bool:
     """Only deeply immutable shape inputs may reuse fixed-K validation."""
-    f=state.fixed
+    f = state.fixed
+    if prepared.cube_array is not None and not prepared.cube:
+        return (type(f.molecules) is tuple and type(f.theta) is tuple and
+                type(f.beta_grid) is tuple)
     return (type(f.molecules) is tuple and type(f.theta) is tuple and
             type(f.beta_grid) is tuple and type(prepared.raw) is tuple and
             all(type(row) is tuple for row in prepared.raw) and
@@ -208,128 +252,146 @@ def _immutable_shape_inputs(state: EMState, prepared: PreparedLikelihoods) -> bo
                 for matrix in prepared.cube))
 
 
-def normalize_responsibilities(log_joint: Matrix) -> Matrix:
-    if not log_joint or not log_joint[0] or any(len(row)!=len(log_joint[0]) for row in log_joint):
-        raise ValueError('nonempty rectangular log-joint matrix required')
-    result=[]
-    for row in log_joint:
-        shift=_max(row);values=tuple(_exp(v-shift) for v in row);denominator=sum(values)
-        result.append(tuple(_divide(v,denominator) for v in values))
-    return tuple(result)
-
-
-def expected_complete_log(log_joint: Matrix, responsibility: Matrix) -> float:
-    return sum(0. if z==0 else z*a for row,zrow in zip(log_joint,responsibility,strict=True) for a,z in zip(row,zrow,strict=True))
-
-
-def elbo(log_joint: Matrix, responsibility: Matrix) -> float:
-    q=expected_complete_log(log_joint,responsibility)
-    entropy=sum(0. if z==0 else -z*_log(z) for row in responsibility for z in row)
-    result=q+entropy
-    if math.isnan(result):raise ValueError('lower bounder is na.')
-    return result
-
-
-def e_step_reference(state: EMState, prepared: PreparedLikelihoods, *, cached_log_joint: Matrix | None = None,
-           update_index: int | None = None, _shape_validated: bool = False) -> EStepResult:
-    """Complete first E-step: fill all columns once, then normalize once."""
-    if not _shape_validated:_shape(state,prepared)
-    f=state.fixed;k=len(state.alpha);likelihood=[];joints=[]
-    lookup=[(f.beta_grid.index(b),f.theta.index(a)) for a,b in zip(state.alpha,state.beta)]
-    for i in range(len(f.molecules)):
-        selected=[prepared.cube[bi][i][ti] for bi,ti in lookup]+[prepared.noise_log]
-        likelihood.append(tuple(_exp(v) for v in selected))
-        joints.append(tuple(_log(max(w,sys.float_info.min))+v for w,v in zip(state.weights,selected)))
-    joint=tuple(joints)
-    if cached_log_joint is not None:
-        # Legacy em_algo refreshes only the selected PAS column. Other PAS
-        # columns and noise retain their previous log-joints, including weights.
-        selected=0 if update_index is None and k==1 else update_index
-        if (type(selected) is not int or not 0<=selected<k or
-            len(cached_log_joint)!=len(joint) or any(len(row)!=k+1 for row in cached_log_joint)):
-            raise ValueError('cached logjoint requires N by K+1 and a selected PAS index')
-        joint=tuple(tuple(row[j] if j==selected else cached[j] for j in range(k+1))
-                    for row,cached in zip(joint,cached_log_joint))
-    z=normalize_responsibilities(joint)
-    raw=tuple(tuple(_exp(v) for v in row) for row in joint)
-    row_max=tuple(_max(row) for row in joint)
-    shifted=tuple(tuple(_exp(v-maximum) for v in row) for row,maximum in zip(joint,row_max))
-    scales=tuple(sum(row) for row in shifted)
-    observed=tuple(maximum+_log(total) for maximum,total in zip(row_max,scales))
-    q=expected_complete_log(joint,z);entropy=sum(0. if v==0 else -v*_log(v) for row in z for v in row)
-    error=None
-    try:
-        bound=q+entropy
-        if math.isnan(bound):raise ValueError('lower bounder is na.')
-    except ValueError:bound=None;error='ValueError'
-    return EStepResult(tuple(row[:k] for row in likelihood),tuple(row[-1] for row in likelihood),joint,raw,shifted,tuple(sum(row) for row in raw),scales,observed,observed,z,Bookkeeping(q,entropy,bound,error),state.ids+('NOISE',),(True,)*(k+1))
-
-
-_ESTEP_IMPLEMENTATION = 'C3'
-
-def e_step(state: EMState, prepared: PreparedLikelihoods, *, cached_log_joint: Matrix | None = None,
+def e_step(state: EMState, prepared: PreparedLikelihoods, *, cached_log_joint=None,
            update_index: int | None = None, _shape_validated: bool = False,
-           implementation: str | None = None) -> EStepResult:
-    """Dispatch implementation only; the P3B reference is retained verbatim."""
-    selected = _ESTEP_IMPLEMENTATION if implementation is None else implementation
-    if selected == 'reference':
-        return e_step_reference(state, prepared, cached_log_joint=cached_log_joint,
-                                update_index=update_index, _shape_validated=_shape_validated)
-    if selected == 'C3':
-        from ._estep_c3 import chunked
-        return chunked(state, prepared, cached_log_joint=cached_log_joint,
-                       update_index=update_index, _shape_validated=_shape_validated)
-    from ._estep_adapter import accelerated
-    return accelerated(state, prepared, cached_log_joint=cached_log_joint,
-                       update_index=update_index, _shape_validated=_shape_validated,
-                       implementation=selected)
+           arrays_only: bool = False) -> EStepResult:
+    """Run E-step via the vectorized C3 engine (single-pass when arrays_only=True)."""
+    from ._estep_c3 import chunked
+    return chunked(state, prepared, cached_log_joint=cached_log_joint,
+                   update_index=update_index, _shape_validated=_shape_validated,
+                   arrays_only=arrays_only)
 
 
-def update_weights(responsibility: Matrix) -> tuple[float, ...]:
-    if not responsibility or not responsibility[0] or any(len(row)!=len(responsibility[0]) for row in responsibility):
+def _responsibility_array(responsibility) -> np.ndarray:
+    if isinstance(responsibility, np.ndarray):
+        return np.ascontiguousarray(responsibility, dtype=np.float64)
+    return np.ascontiguousarray(np.asarray(responsibility, dtype=np.float64))
+
+
+def _grid_arrays(fixed: FixedInputs) -> tuple[np.ndarray, np.ndarray]:
+    """Contiguous theta / beta_grid arrays for Numba M-step / eligible masks."""
+    return (
+        np.asarray(fixed.theta, dtype=np.float64),
+        np.asarray(fixed.beta_grid, dtype=np.float64),
+    )
+
+
+def update_weights(responsibility) -> tuple[float, ...]:
+    """Column means of responsibilities (N×(K+1)); accepts tuples or ndarray."""
+    if isinstance(responsibility, np.ndarray):
+        z = _responsibility_array(responsibility)
+        if z.ndim != 2 or z.shape[0] == 0:
+            raise ValueError('nonempty rectangular responsibility matrix required')
+        from ._mstep_c1 import column_means_ltr
+        return tuple(float(v) for v in column_means_ltr(z))
+    if not responsibility or not responsibility[0] or any(len(row) != len(responsibility[0]) for row in responsibility):
         raise ValueError('nonempty rectangular responsibility matrix required')
-    return tuple(sum(row[j] for row in responsibility)/len(responsibility) for j in range(len(responsibility[0])))
+    return tuple(sum(row[j] for row in responsibility) / len(responsibility) for j in range(len(responsibility[0])))
 
 
-def m_step(state: EMState, prepared: PreparedLikelihoods, responsibility: Matrix, k: int,
-           *, _shape_validated: bool = False) -> MStepResult:
-    """Update every weight and exactly one PAS alpha/beta, without reordering."""
-    if not _shape_validated:_shape(state,prepared)
-    f=state.fixed;K=len(state.alpha)
-    if not isinstance(k,int) or not 0<=k<K:raise ValueError('update index must name a PAS component')
-    if len(responsibility)!=len(f.molecules) or any(len(row)!=K+1 for row in responsibility):
-        raise ValueError('responsibility matrix requires N by K+1 including noise')
-    weights=update_weights(responsibility)
+def _eligible_theta_indices(state: EMState, k: int) -> tuple[int, ...]:
+    """PAS k support on the theta grid (protected / ordered-component bounds)."""
+    f = state.fixed
+    K = len(state.alpha)
+    theta, _ = _grid_arrays(f)
     if f.protected is not None and state.alpha[k] in f.protected:
-        eligible=tuple(j for j,t in enumerate(f.theta) if t==state.alpha[k])
-    else:
-        lower=f.min_theta if k==0 else state.alpha[k-1]+state.beta[k-1]
-        upper=f.L if k==K-1 else state.alpha[k+1]
-        eligible=tuple(j for j,t in enumerate(f.theta) if lower<=t<=upper)
-    if not eligible:raise ValueError('empty parameter support')
-    objectives=[];positions=[]
+        target = state.alpha[k]
+        return tuple(int(j) for j in np.flatnonzero(theta == target))
+    lower = f.min_theta if k == 0 else state.alpha[k - 1] + state.beta[k - 1]
+    upper = f.L if k == K - 1 else state.alpha[k + 1]
+    return tuple(int(j) for j in np.flatnonzero((theta >= lower) & (theta <= upper)))
+
+
+def m_step_reference(state: EMState, prepared: PreparedLikelihoods, responsibility: Matrix, k: int,
+                     *, _shape_validated: bool = False) -> MStepResult:
+    """Pure-Python M-step retained for parity tests."""
+    if not _shape_validated:
+        _shape(state, prepared)
+    f = state.fixed
+    K = len(state.alpha)
+    if not isinstance(k, int) or not 0 <= k < K:
+        raise ValueError('update index must name a PAS component')
+    if isinstance(responsibility, np.ndarray):
+        raise ValueError('m_step_reference requires nested-tuple responsibility')
+    if len(responsibility) != len(f.molecules) or any(len(row) != K + 1 for row in responsibility):
+        raise ValueError('responsibility matrix requires N by K+1 including noise')
+    if not prepared.cube:
+        raise ValueError('m_step_reference requires nested cube tuples')
+    weights = update_weights(responsibility)
+    eligible = _eligible_theta_indices(state, k)
+    if not eligible:
+        raise ValueError('empty parameter support')
+    objectives = []
+    positions = []
     for matrix in prepared.cube:
-        scores=[sum(row[k]*matrix[i][j] for i,row in enumerate(responsibility) if row[k]>0) for j in eligible]
-        index=_argmax(scores);objectives.append(scores[index]);positions.append(f.theta[eligible[index]])
-    winner=_argmax(objectives);alpha=list(state.alpha);beta=list(state.beta)
-    alpha[k]=positions[winner];beta[k]=f.beta_grid[winner]
-    updated=replace(state,alpha=tuple(alpha),beta=tuple(beta),weights=weights)
-    return MStepResult(updated,eligible,tuple(objectives),winner,objectives[winner])
+        scores = [
+            sum(row[k] * matrix[i][j] for i, row in enumerate(responsibility) if row[k] > 0)
+            for j in eligible
+        ]
+        index = _argmax(scores)
+        objectives.append(scores[index])
+        positions.append(f.theta[eligible[index]])
+    winner = _argmax(objectives)
+    alpha = list(state.alpha)
+    beta = list(state.beta)
+    alpha[k] = positions[winner]
+    beta[k] = f.beta_grid[winner]
+    updated = replace(state, alpha=tuple(alpha), beta=tuple(beta), weights=weights)
+    return MStepResult(updated, eligible, tuple(objectives), winner, objectives[winner])
 
 
-def m_step_output(state: EMState, prepared: PreparedLikelihoods, responsibility: Matrix,
-                  k: int, pre_update_bookkeeping: dict) -> dict:
-    """Serialization boundary retains legacy empty-support errors in audits."""
-    try:
-        result=m_step(state,prepared,responsibility,k)
-    except ValueError as error:
-        if str(error)!='empty parameter support':raise
-        return {'status':'ERROR','error_class':'ValueError','error_scope':'empty_parameter_support','component_ids':state.ids+('NOISE',)}
-    return {'status':'VALUE','state':result.state.parameters(),'eligible_indices':result.eligible_indices,'objective_by_beta':result.objective_by_beta,'selected_beta_index':result.selected_beta_index,'selected_objective':result.selected_objective,'component_present':(True,)*len(state.weights),'positive_weight':tuple(w>0 for w in result.state.weights),'pre_update_bookkeeping':pre_update_bookkeeping}
+def m_step(state: EMState, prepared: PreparedLikelihoods, responsibility, k: int,
+           *, _shape_validated: bool = False, implementation: str | None = None) -> MStepResult:
+    """Update every weight and exactly one PAS alpha/beta, without reordering."""
+    selected = 'C1' if implementation is None else implementation
+    if selected == 'reference':
+        return m_step_reference(
+            state, prepared, responsibility, k, _shape_validated=_shape_validated
+        )
+    if selected != 'C1':
+        raise ValueError(f'unknown M-step implementation: {selected!r}')
 
+    if not _shape_validated:
+        _shape(state, prepared)
+    f = state.fixed
+    K = len(state.alpha)
+    if not isinstance(k, int) or not 0 <= k < K:
+        raise ValueError('update index must name a PAS component')
+    if isinstance(responsibility, np.ndarray):
+        z = _responsibility_array(responsibility)
+        if z.shape != (len(f.molecules), K + 1):
+            raise ValueError('responsibility matrix requires N by K+1 including noise')
+        weights = update_weights(z)
+    else:
+        if len(responsibility) != len(f.molecules) or any(len(row) != K + 1 for row in responsibility):
+            raise ValueError('responsibility matrix requires N by K+1 including noise')
+        weights = update_weights(responsibility)
+        z = _responsibility_array(responsibility)
+    eligible = _eligible_theta_indices(state, k)
+    if not eligible:
+        raise ValueError('empty parameter support')
 
-def one_cycle(state: EMState, prepared: PreparedLikelihoods, k: int) -> dict:
-    """Exactly one E then one M. No likelihood refresh or second E after M."""
-    e=e_step(state,prepared)
-    m=m_step_output(state,prepared,e.responsibility,k,asdict(e.bookkeeping))
-    return {'estep':asdict(e),'mstep':m,'e_calls':1,'m_calls':1}
+    if os.environ.get('SCAPE2_DEVICE', 'cpu') == 'cuda':
+        from ._mstep_cuda import select_alpha_beta
+    else:
+        from ._mstep_c1 import select_alpha_beta
+
+    z_k = np.ascontiguousarray(z[:, k])
+    cube = _cube_ndarray(prepared)
+    eligible_arr = np.asarray(eligible, dtype=np.int64)
+    theta, beta_grid = _grid_arrays(f)
+    winner, alpha_k, beta_k, objectives = select_alpha_beta(
+        z_k, cube, eligible_arr, theta, beta_grid
+    )
+    alpha = list(state.alpha)
+    beta = list(state.beta)
+    alpha[k] = float(alpha_k)
+    beta[k] = float(beta_k)
+    updated = replace(state, alpha=tuple(alpha), beta=tuple(beta), weights=weights)
+    return MStepResult(
+        updated,
+        eligible,
+        tuple(float(v) for v in objectives),
+        int(winner),
+        float(objectives[winner]),
+    )

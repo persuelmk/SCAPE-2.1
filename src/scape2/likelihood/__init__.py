@@ -1,1 +1,1 @@
-"""SCAPE likelihood primitives. Mixture fitting remains unimplemented."""
+"""SCAPE likelihood primitives."""

@@ -1,5 +1,5 @@
 """Legacy-equivalent downstream assembly; no model fitting or new UMI rules."""
-import copy,csv,gzip,json,math
+import copy,csv,gzip,json,math,pickle
 from collections import defaultdict,Counter
 from pathlib import Path
 
@@ -43,7 +43,7 @@ def assemble_region(region,frame,read_rows,candidates,components,seeds,seed_audi
 def complete_region(audit,options,contribution_sink=None):
     r=audit['result']
     if r['status']!='ok':return copy.deepcopy(r)
-    frame=[{k:v for k,v in row.items() if k not in ASSIGNMENT_FIELDS} for row in r['molecules']]
+    frame=[dict(row) for row in r['molecules']]
     # P2F numerics permit equivalent floats; native all-present endpoint columns
     # are integer columns. Restore their exact raw representation for serialization.
     raw={row['qname']:row for row in audit['input_rows']}
@@ -70,12 +70,30 @@ def _write_table(path,rows,columns=None,sep='\t'):
         for row in rows:
             writer.writerow(['' if not present(row.get(k)) else str(float(row[k])) if k in floating else row[k] for k in columns])
 
+def write_region_shard(result, path):
+    """Persist one region result; used so the runner can drop in-memory payloads."""
+    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    with gzip.open(path,'wb') as handle:
+        pickle.dump(result,handle,protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def load_region_shard(path):
+    with gzip.open(path,'rb') as handle:
+        return pickle.load(handle)
+
+
 def write_outputs(results,outdir,assignment_mode):
-    """Preserve native logical schemas/order and default missing/rounding rules."""
+    """Preserve native logical schemas/order and default missing/rounding rules.
+
+    ``results`` may be a list or a one-pass iterator (P3 shard merge).
+    """
     out=Path(outdir);out.mkdir(parents=True,exist_ok=True)
     candidates=[];components=[];seeds=[];molecules=[];reads=[];qc=[]
     counts={k:defaultdict(float) for k in ('hard_counts','hard_direct_counts','hard_r2_counts','expected_counts')}
+    n_regions=0;n_ok=0
     for r in results:
+        n_regions+=1
+        if r.get('status')=='ok':n_ok+=1
         qc.append(dict(region=r['region'],status=r['status'],n_molecules=r.get('n',0),**r.get('qc',{})))
         components.extend(r.get('all_candidates',[]));seeds.extend(r.get('seed_audit',[]))
         if r['status']!='ok':continue
@@ -101,6 +119,24 @@ def write_outputs(results,outdir,assignment_mode):
     cells=sorted(cells);matrix_rows=[];integral=all(float(v).is_integer() for v in matrix.values())
     for pas in sorted({k[0] for k in matrix}):matrix_rows.append(dict(pas_id=pas,**{cb:int(matrix.get((pas,cb),0.)) if integral else matrix.get((pas,cb),0.) for cb in cells}))
     _write_table(out/'pasite.csv.gz',matrix_rows,['pas_id']+cells,sep=',')
-    summary=dict(regions=len(results),regions_ok=sum(r['status']=='ok' for r in results),pas_candidates=len(candidates),molecules=len(molecules),pas_candidates_pre_filter=len(components),r1_seeds=len(seeds),r1_seeds_pruned=sum(s.get('seed_status')=='model_pruned' for s in seeds),reads_reported=len(reads),assignment_mode=assignment_mode)
+    summary=dict(regions=n_regions,regions_ok=n_ok,pas_candidates=len(candidates),molecules=len(molecules),pas_candidates_pre_filter=len(components),r1_seeds=len(seeds),r1_seeds_pruned=sum(s.get('seed_status')=='model_pruned' for s in seeds),reads_reported=len(reads),assignment_mode=assignment_mode)
     (out/'run_summary.json').write_text(json.dumps(summary,indent=2))
+    return summary
+
+
+def write_outputs_from_shards(shard_paths,outdir,assignment_mode,*,cleanup=True):
+    """Merge region shards in order; optionally delete each shard after load."""
+    def _iter():
+        for path in shard_paths:
+            path=Path(path)
+            yield load_region_shard(path)
+            if cleanup:
+                path.unlink(missing_ok=True)
+    summary=write_outputs(_iter(),outdir,assignment_mode)
+    if cleanup and shard_paths:
+        parent=Path(shard_paths[0]).parent
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
     return summary

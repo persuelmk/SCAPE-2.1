@@ -9,3 +9,5 @@ results/
 *.bam
 *.bai
 *.csi
+*.nbc
+*.nbi

@@ -140,22 +140,38 @@ def initialize_components(k,fixed,windows,config,rng):
     return alpha,rng.choice(half,size=k)
 
 
-def run_selection(case, *, prepared=None):
+def _slim_trial(trial):
+    """Production retention: drop schedules and keep BIC/ELBO/state fields."""
+    keep=('K','order','trial','bic','q','p','N','iterations','converged','termination',
+          'state','lb','initial','chosen_trial','trial_scores','labels')
+    return {key:trial[key] for key in keep if key in trial}
+
+
+def run_selection(case, *, prepared=None, audit_level=None):
     fixed=copy.deepcopy(case['fixed']);config=case['selection'];rng=np.random.RandomState(case['numpy_seed']);py=random.Random(case['python_seed'])
+    level=audit_level if audit_level is not None else case.get('audit_level','full')
+    if level not in ('summary','full'):
+        raise ValueError("audit_level must be 'summary' or 'full'")
     seeds=config.get('seeds',[]);grid=np.asarray(fixed['theta'])
     snapped=[float(grid[np.argmin(abs(grid-v))]) for v in sorted(seeds)]
     fixed['protected']=snapped or None
     windows=data_windows(fixed)
     dummy={'fixed':fixed,'state':{'ids':['PAS_0'],'alpha':[fixed['theta'][0]],'beta':[fixed['beta_grid'][0]],'weights':[.9,.1]}}
-    if prepared is None:prepared=prepare_likelihoods(state_from_case(dummy).fixed)
+    if prepared is None:
+        prepared=prepare_likelihoods(
+            state_from_case(dummy).fixed,
+            materialize_tuples=(level=='full'),
+        )
+    arrays_only=level!='full'
     candidates=candidate_range(config['min_k'],config['max_k'],len(seeds),config['competitive'])
     trials=[];per_k=[]
     def fit(alpha,beta,weights,coordinates_fixed=False):
         k=len(alpha);state_dict={'ids':[f'PAS_{i}' for i in range(k)],'alpha':list(map(float,alpha)),'beta':list(map(float,beta)),'weights':list(map(float,weights))}
         trial={'initial':state_dict,'state':None,'bic':None,'q':None,'p':3*k+1,'N':len(fixed['molecules']),'iterations':0,'converged':False,'termination':'NOT_STARTED','schedule':[]}
-        update=schedule(k,200 if coordinates_fixed else 50,py);trial['schedule']=update
+        update=schedule(k,200 if coordinates_fixed else 50,py)
+        if level=='full':trial['schedule']=update
         state=state_from_case({'fixed':fixed,'state':state_dict})
-        result=run_fixed_k(state,prepared,nround=200 if coordinates_fixed else 50,region=case['region'],update_schedule=tuple(update),fixed_coordinates=coordinates_fixed)
+        result=run_fixed_k(state,prepared,nround=200 if coordinates_fixed else 50,region=case['region'],update_schedule=tuple(update),fixed_coordinates=coordinates_fixed,audit_level=level)
         final=result['final'];last=result['trace'][-1]
         trial.update(iterations=final['iterations'],converged=final['converged'],termination=final['termination_reason'])
         if not final['legacy_returned']:
@@ -179,20 +195,34 @@ def run_selection(case, *, prepared=None):
         chosen,scores=choose_trials(current,config['min_pa_gap'])
         winner=copy.deepcopy(current[chosen]);winner['trial_scores']=scores;winner['chosen_trial']=chosen;per_k.append(winner)
     selected=choose_candidates(per_k)
-    output={'candidate_k':candidates,'windows':{k:v.tolist() for k,v in windows.items()},'trials':trials,'per_k':per_k,'selected_k':None,'returned_k':None,'selected_candidate_index':selected,'fallback':'NO_VALID_CANDIDATE' if selected is None else 'NONE','returned':None,'pruning':None}
-    if selected is None:return output
+    output={'candidate_k':candidates,'windows':{k:v.tolist() for k,v in windows.items()},'trials':trials,'per_k':per_k,'selected_k':None,'returned_k':None,'selected_candidate_index':selected,'fallback':'NO_VALID_CANDIDATE' if selected is None else 'NONE','returned':None,'pruning':None,'audit_level':level}
+    if selected is None:
+        if level=='summary':
+            output['trials']=[_slim_trial(t) for t in trials]
+            output['per_k']=[_slim_trial(t) for t in per_k]
+        return output
     winner=copy.deepcopy(per_k[selected]);output['selected_k']=winner['K']
     state=winner['state'];k=winner['K'];protected=snapped if not config['competitive'] else []
     keep=np.asarray(state['weights'][:-1])>=config['min_ws']
     if protected:keep|=np.isin(state['alpha'],protected)
     if keep.sum()==k or keep.sum()==0:
-        e=e_step(state_from_case({'fixed':fixed,'state':state}),prepared)
+        e=e_step(state_from_case({'fixed':fixed,'state':state}),prepared,arrays_only=arrays_only)
         winner['labels']=np.asarray(e.log_joint).argmax(axis=1).tolist();output['pruning']='NONE' if keep.sum()==k else 'ALL_BELOW_THRESHOLD_KEEP_ALL'
     else:
         alpha=np.asarray(state['alpha'])[keep];beta=np.asarray(state['beta'])[keep]
         weights=rng.uniform(size=len(alpha)+1)+1;weights[-1]-=1;weights/=weights.sum()
         refit,last=fit(alpha,beta,weights,coordinates_fixed=True)
-        if refit['state'] is None:output['fallback']='LEGACY_RUNTIME_LIMITATION';output['pruning']='REFIT_FAILURE';return output
+        if refit['state'] is None:
+            output['fallback']='LEGACY_RUNTIME_LIMITATION';output['pruning']='REFIT_FAILURE'
+            if level=='summary':
+                output['trials']=[_slim_trial(t) for t in trials]
+                output['per_k']=[_slim_trial(t) for t in per_k]
+            return output
         winner=refit;winner['labels']=np.asarray(last['log_joint']).argmax(axis=1).tolist();output['pruning']='WEIGHT_ONLY_REFIT'
     output['returned']=winner;output['returned_k']=len(winner['state']['alpha'])
+    if level=='summary':
+        output['trials']=[_slim_trial(t) for t in trials]
+        output['per_k']=[_slim_trial(t) for t in per_k]
+        output['returned']=_slim_trial(winner)
+        # windows are useful QC; keep. Drop nothing else required for callers.
     return output

@@ -1,68 +1,49 @@
 # SCAPE2
 
-SCAPE2 is a clean Python implementation of the `SCAPE-v2.1` single-cell alternative polyadenylation model. The project is currently a development reference: scientific parity and performance gates must pass before a stable release.
-
-## Status
-
-- Source of scientific truth: frozen `SCAPE-v2.1` commit `e43a33159203c89e9db7c348749d864c1a6b9883`.
-- Reused numerical code is recorded in `docs/REUSED_SOURCE_MANIFEST.tsv` and comes from parity donor commit `f88e9632aa0bdd0b039874e43244314fdb89f214`.
-- The user requested publication of this development snapshot. A repository
-  license has not yet been selected; downstream reuse and redistribution terms
-  remain unresolved until the copyright holder adds an explicit license.
-- Scientific parity is verified on the current 42-region test panel, but the
-  implementation is not yet performance-ready: the strict Python backend is
-  substantially slower and uses more peak memory than the reference.
+SCAPE2 is a clean, reproducible Python implementation of the `SCAPE-v2.1` single-cell alternative polyadenylation (APA) model.
 
 ## Install
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -U pip
-python -m pip install -e '.[speed,test]'
-pytest
+pip install -e '.[speed]'
 ```
 
-The minimal runtime dependencies are NumPy and pysam. Numba remains an
-experimental optional backend; it is not the production default because the
-current full-panel benchmark did not meet the speed or memory release gate.
+Minimal runtime dependencies are NumPy, pysam, and Numba (used for default strict-order float64 likelihood prep and M-step). Single-thread BLAS/OpenMP defaults (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`) are set automatically in `scape2.cli` to avoid thread oversubscription during multi-core runs.
 
-## Quantify
+## Quick Start
 
-Separate R1/R2 BAMs:
+### Option A: One-step run directly from GTF + BAM (Recommended)
+
+Supports both **GENCODE** (`gene_type`/`transcript_type`, `chr`-prefixed, `lncRNA`) and **Ensembl** (`gene_biotype`/`transcript_biotype`, `lincRNA`/`antisense`/`lncRNA`) GTF/GTF.gz annotations. Automatically extracts SCAPE-style 3′ terminal-exon (3′UTR) windows matching the BAM reference chromosomes (mitochondrial chromosomes `MT`/`chrM` merge overlaps only without 500 bp bridging), saves `prepared_regions.tsv` into `--out`, and runs quantification:
 
 ```bash
-scape2 quantify \
-  --regions regions.tsv \
-  --bam-r1 R1.sorted.bam \
-  --bam-r2 R2.sorted.bam \
+scape2 run \
+  --gtf /path/to/annotation.gtf.gz \
+  --bam paired.sorted.bam \
   --out results/run1 \
   --cores 8
 ```
 
-One paired BAM:
+`scape2 quantify` also accepts `--gtf` directly as an alternative to `--regions`.
+
+### Option B: Two-step prepare + quantify (Reusable regions file)
 
 ```bash
-scape2 quantify \
-  --regions regions.tsv \
-  --bam-paired paired.sorted.bam \
-  --out results/run1 \
-  --cores 8
+scape2 prepare --gtf annotation.gtf.gz --out regions.tsv
+scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out results/run1 --cores 8
 ```
 
-Use `--barcodes filtered/barcodes.tsv.gz` only when explicit whitelist filtering is desired. Compatibility tests against a legacy run must use the same filtering behavior as that run.
+### Input & Options Notes
 
-Main outputs include `pas_candidates.tsv`, `molecule_assignments.tsv.gz`, `cell_pas_counts.tsv.gz`, `pasite.csv.gz`, `region_qc.tsv`, `run_summary.json`, `run_record.json` and `region_timing.json`.
+- **Single-BAM mode (`--bam` / `--bam-paired`)**: separates mates by SAM read1/read2 flags and joins by read name. A recognized CeleScope-PE 3′ STARsolo header automatically supplies the R1 5′ clip and enables R1 direct PAS evidence; missing mates fall back to R2 only.
+- **Legacy two-BAM mode**: `--bam-r1` and `--bam-r2` remain available.
+- **Cell whitelist**: pass `--barcodes filtered/barcodes.tsv.gz` when explicit CB filtering is desired.
+- **Execution & memory defaults**: CPU multi-core (`--device cpu --cores N`), `--audit-level summary`, `--stream-regions`, and `--schedule-by-cost` are all enabled by default. Use `--audit-level full` only when debugging EM/selection traces.
+- **Main outputs**: `pas_candidates.tsv`, `pas_quantification.tsv`, `cell_pas_counts.tsv.gz`, `pasite.csv.gz`, `molecule_assignments.tsv.gz`, `read_pas_assignments.tsv.gz`, `region_qc.tsv`, `r1_seed_audit.tsv`, `run_summary.json`, `run_record.json`, `region_timing.json` (plus `prepared_regions.tsv` when using `--gtf`).
 
-## Parity policy
+## Scientific Parity & Performance
 
-PAS coordinates, selected component count, region status, discrete molecule assignment and hard PAS usage must match the frozen reference exactly. Floating posterior and expected usage use the predeclared tolerance documented in `docs/SCIENTIFIC_PARITY.md`. A faster implementation that fails these gates is rejected.
-
-The original reference leaves Python's `random` generator unseeded. Therefore,
-posterior and expected usage from two unmodified reference runs are not exactly
-reproducible. Parity runs use an external, documented wrapper that seeds
-`random` per region without changing any reference source file. Hard PAS usage
-and the PAS-by-cell matrix are deterministic in the observed reference runs.
-
-The complete 42-region site list, runtime measurements and comparison scope are
-recorded in [`TEST_REPORT.md`](TEST_REPORT.md).
+- Source of scientific truth: frozen `SCAPE-v2.1` commit `e43a33159203c89e9db7c348749d864c1a6b9883`.
+- Reused numerical code is recorded in `docs/REUSED_SOURCE_MANIFEST.tsv`.
+- Strict float64 CPU optimizations preserve all 9 scientific output tables byte-for-byte against the baseline (see `docs/SCIENTIFIC_PARITY.md`, `TEST_REPORT.md`, and `docs/PERFORMANCE_ACCELERATION_20261124.md`).
+- 42-region testis chr1 benchmark: 157.92 s (original 1-core) -> 87.32 s (optimized 1-core) -> 35.37 s (optimized 4-core CPU). Hybrid CUDA (90.19 s) is slower than optimized 1-core CPU on this panel, so CPU multi-core remains the default.
