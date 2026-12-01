@@ -20,7 +20,7 @@ Supports both **GENCODE** (`gene_type`/`transcript_type`, `chr`-prefixed, `lncRN
 scape2 run \
   --gtf /path/to/annotation.gtf.gz \
   --bam paired.sorted.bam \
-  --out results/run1 \
+  --out ./outdir \
   --cores 8
 ```
 
@@ -30,7 +30,7 @@ scape2 run \
 
 ```bash
 scape2 prepare --gtf annotation.gtf.gz --out regions.tsv
-scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out results/run1 --cores 8
+scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --cores 8
 ```
 
 ### Input & Options Notes
