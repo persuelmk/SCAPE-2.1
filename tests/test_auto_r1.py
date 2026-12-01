@@ -52,13 +52,42 @@ def test_single_bam_auto_r1_and_overrides(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run", run)
     bam = header_bam(tmp_path / "input.bam", star_command())
     opts = tmp_path / "opts.json"
-    opts.write_text(json.dumps(dict(r1_known_terminal_clip=84, r1_orientation="same")))
+    opts.write_text(json.dumps(dict(r1_known_terminal_clip=84, r1_orientation="same", min_pa_gap=27)))
     args = ["quantify", "--regions", "unused.tsv", "--bam", str(bam), "--out", "unused"]
     assert cli.main(args) == 0
     assert detected[-1]["r1_known_terminal_clip"] == 90
     assert detected[-1]["r1_structure_policy"] == "if-present"
     assert cli.main(args + ["--options-json", str(opts),
                             "--r1-orientation", "opposite", "--r1-structure-policy", "require"]) == 0
+    assert detected[-1]["min_pa_gap"] == 27
     assert detected[-1]["r1_known_terminal_clip"] == 84
     assert detected[-1]["r1_orientation"] == "opposite"
     assert detected[-1]["r1_structure_policy"] == "require"
+
+
+
+def test_unpaired_single_bam_retains_r2_evidence(tmp_path):
+    from scape2.config import DEFAULTS
+    from scape2.quantify.region import read_evidence
+
+    bam = tmp_path / "single.bam"
+    header = {"SQ": [{"SN": "1", "LN": 1000}]}
+    with pysam.AlignmentFile(bam, "wb", header=header) as f:
+        for name, flag in (("unpaired", 0), ("R1", 65)):
+            read = pysam.AlignedSegment(f.header)
+            read.query_name = name
+            read.flag = flag
+            read.reference_id = 0
+            read.reference_start = 100
+            read.mapping_quality = 60
+            read.cigarstring = "50M"
+            read.query_sequence = "A" * 50
+            read.set_tags([("CB", "CELL"), ("UB", "UMI"), ("GX", "GENE")])
+            f.write(read)
+    pysam.index(str(bam))
+    rows, _, _ = read_evidence({
+        "region": "1\t90\t200\t+", "tag": "CB,UB",
+        "bam_r1": bam, "bam_r2": bam,
+        "options": dict(DEFAULTS, paired_bam_mode=True),
+    })
+    assert [(row["qname"], row["tier"]) for row in rows] == [("unpaired", "R2-only")]

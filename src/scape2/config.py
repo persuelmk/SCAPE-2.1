@@ -1,4 +1,4 @@
-"""Frozen SCAPE-v2.1-compatible defaults and validation."""
+"""SCAPE2 defaults and validation (with LRIAPA-style R1 local assignment & minor-peak filtering)."""
 
 DEFAULTS = {
     "assignment_mode": "high-confidence",
@@ -22,6 +22,7 @@ DEFAULTS = {
     "min_posterior_margin": 0.20,
     "min_protected_r1_cell_fraction": 0.20,
     "min_protected_r1_fraction": 0.20,
+    "min_r1_seed_usage": 0.01,
     "min_reads": 50,
     "n_max_apa": 5,
     "n_min_apa": 1,
@@ -50,6 +51,12 @@ def validate(options):
         raise ValueError("require 1 <= n_min_apa <= n_max_apa")
     if options["min_reads"] < 0:
         raise ValueError("min_reads must be non-negative")
+    if options.get("merge_distance", 25) < 0 or options.get("min_pa_gap", 20) < 0:
+        raise ValueError("merge_distance and min_pa_gap must be non-negative")
+    if options.get("max_r1_reassign_distance", 25) <= 0:
+        raise ValueError("max_r1_reassign_distance must be positive")
+    if not (0.0 <= float(options.get("min_r1_seed_usage", 0.01)) <= 1.0):
+        raise ValueError("min_r1_seed_usage must be in [0, 1]")
     if options["assignment_mode"] not in {"scape-compatible", "high-confidence"}:
         raise ValueError("invalid assignment_mode")
     if options.get("audit_level", "summary") not in {"summary", "full"}:

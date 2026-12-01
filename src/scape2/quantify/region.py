@@ -23,13 +23,13 @@ def primary(records,minimum=0):
     return records[0]
 def endpoint(read,known_clip):
     pairs=[p for p in read.get_aligned_pairs(matches_only=False) if p[0] is not None and p[1] is not None]
-    if not pairs:return None,None
+    if not pairs or not read.query_length:return None,None
     q,r=(max if read.is_reverse else min)(pairs,key=lambda x:x[0])
     unmapped=read.query_length-1-q if read.is_reverse else q
     residual=max(0,unmapped-max(0,int(known_clip or 0)))
     return int(r+1+residual if read.is_reverse else r+1-residual),int(residual)
 def tier(read,clip,opts):
-    if read.is_unmapped or read.is_secondary or read.is_supplementary:return 'R2-only'
+    if clip is None or read.is_unmapped or read.is_secondary or read.is_supplementary:return 'R2-only'
     policy=opts['r1_structure_policy'];structure=tag(read,opts['r1_structure_tag'])
     usable=policy=='ignore' or (policy=='if-present' if structure is None else structure.strip().lower() in ('exact','fuzzy','trusted_fuzzy'))
     if nh(read)!=1 or not usable:return 'R2-only'
@@ -49,13 +49,13 @@ def read_evidence(case):
     r2names=defaultdict(list);r1names=defaultdict(list)
     with pysam.AlignmentFile(case['bam_r2'],'rb',check_sq=False) as bam:
         for read in bam.fetch(chrom,max(0,left-1),right+1):
-            if o.get('paired_bam_mode') and not read.is_read2:continue
+            if o.get('paired_bam_mode') and (read.is_read1 or (read.is_paired and not read.is_read2)):continue
             if read.mapping_quality<o['r2_min_mapq'] or not strand_matches(read.flag,strand):continue
             r2names[read.query_name].append(read)
     ext=o['r1_fetch_extension']
     with pysam.AlignmentFile(case['bam_r1'],'rb',check_sq=False) as bam:
         for read in bam.fetch(chrom,max(0,left-1-ext),right+ext):
-            if o.get('paired_bam_mode') and not read.is_read1:continue
+            if o.get('paired_bam_mode') and (not read.is_read1 or read.is_read2):continue
             if not read.is_unmapped:r1names[read.query_name].append(read)
     molecules=defaultdict(list);reads=[];relations=[]
     for name,records in r2names.items():
@@ -110,7 +110,16 @@ def infer_region(case):
     if len(reads)<o['min_reads']:
         result.update(status='too_few_reads',qc=dict(n_reads_reported=len(reads),cell_barcode_filter='none'));return audit
     direct=[r for r in rows if r['tier']=='Direct-A' and _present(r['direct_pas'])]
-    seeds=direct_pas([int(r['direct_pas']) for r in direct],o['cluster_radius'],o['merge_distance'],o['min_direct_support'],o['endpoint_bandwidth'],method=o['r1_caller'])
+    seeds=direct_pas(
+        [int(r['direct_pas']) for r in direct],
+        o['cluster_radius'],
+        o['merge_distance'],
+        o['min_direct_support'],
+        o['endpoint_bandwidth'],
+        method=o['r1_caller'],
+        max_assign_distance=o.get('max_r1_reassign_distance',25),
+        min_seed_usage=o.get('min_r1_seed_usage',0.01),
+    )
     for s in seeds:
         near=nearby(direct,s,s['position'],o);s['endpoint_umi_support']=len(near);s['endpoint_cell_support']=len({r['cb'] for r in near})
         s['endpoint_fraction']=len(near)/max(1,len(direct));s['endpoint_cell_fraction']=s['endpoint_cell_support']/max(1,len({r['cb'] for r in direct}))

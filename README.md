@@ -79,7 +79,8 @@ scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --c
 ### Input & Options Notes
 
 - **Output directory (`--out`)**: target output directory path (e.g. `./outdir`); must not already exist before running.
-- **Single-BAM mode (`--bam` / `--bam-paired`)**: separates mates by SAM read1/read2 flags and joins by read name. A recognized CeleScope-PE 3′ STARsolo header automatically supplies the R1 5′ clip and enables R1 direct PAS evidence; missing mates fall back to R2 only.
+- **Single-BAM mode (`--bam` / `--bam-paired`)**: separates mates by SAM read1/read2 flags and joins by read name. A recognized CeleScope-PE 3′ STARsolo header automatically supplies the R1 5′ clip and enables R1 direct PAS evidence; missing mates fall back to R2 only. An unpaired alignment without a read1 flag can also supply R2 evidence.
+- **R1 seeds**: the CDF caller refines peak coordinates to observed R1 endpoints, then groups adjacent seeds at gaps of at most 25 bp and retains the strongest in each group. The R1 endpoint assignment radius is a separate 25 bp setting. The default model spacing (`--min-pa-gap`) is 20 bp.
 - **Legacy two-BAM mode**: `--bam-r1` and `--bam-r2` remain available.
 - **Cell whitelist**: pass `--barcodes filtered/barcodes.tsv.gz` when explicit CB filtering is desired.
 - **Execution & memory defaults**: CPU multi-core (`--device cpu --cores N`), `--audit-level summary`, `--stream-regions`, and `--schedule-by-cost` are all enabled by default. Use `--audit-level full` only when debugging EM/selection traces.
@@ -89,5 +90,5 @@ scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --c
 
 - Source of scientific truth: frozen `SCAPE-v2.1` commit `e43a33159203c89e9db7c348749d864c1a6b9883`.
 - Reused numerical code is recorded in `docs/REUSED_SOURCE_MANIFEST.tsv`.
-- Strict float64 CPU optimizations preserve all 9 scientific output tables byte-for-byte against the baseline (see `docs/SCIENTIFIC_PARITY.md`, `TEST_REPORT.md`, and `docs/PERFORMANCE_ACCELERATION_20261124.md`).
+- Strict float64 CPU optimizations preserved all 9 scientific output tables byte-for-byte in the historical 42-region parity benchmark. The current R1 seed caller changes PAS selection intentionally (see `docs/SCIENTIFIC_PARITY.md`, `TEST_REPORT.md`, and `docs/PERFORMANCE_ACCELERATION_20261124.md`).
 - 42-region testis chr1 benchmark: 157.92 s (original 1-core) -> 87.32 s (optimized 1-core) -> 35.37 s (optimized 4-core CPU). Hybrid CUDA (90.19 s) is slower than optimized 1-core CPU on this panel, so CPU multi-core remains the default.

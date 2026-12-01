@@ -85,23 +85,23 @@ def _add_quantify_args(subparser):
     subparser.add_argument("--merge-gap", type=int, default=500,
                            help="Max bp gap to merge same-strand terminal exons when using --gtf (default: 500)")
     subparser.add_argument("--tag", default="CB,UB")
-    subparser.add_argument("--gene-tag", default=DEFAULTS["gene_tag"])
+    subparser.add_argument("--gene-tag", default=None)
     subparser.add_argument("--cores", type=int, default=1)
     subparser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
                            help="Execution device (CPU multi-core is default and recommended; cuda requires --cores 1)")
     subparser.add_argument("--seed", type=int, default=0)
-    subparser.add_argument("--n-min-apa", type=int, default=DEFAULTS["n_min_apa"])
-    subparser.add_argument("--n-max-apa", type=int, default=DEFAULTS["n_max_apa"])
-    subparser.add_argument("--min-reads", type=int, default=DEFAULTS["min_reads"])
-    subparser.add_argument("--min-pa-gap", type=int, default=DEFAULTS["min_pa_gap"])
+    subparser.add_argument("--n-min-apa", type=int, default=None)
+    subparser.add_argument("--n-max-apa", type=int, default=None)
+    subparser.add_argument("--min-reads", type=int, default=None)
+    subparser.add_argument("--min-pa-gap", type=int, default=None)
     subparser.add_argument("--assignment-mode", choices=("scape-compatible", "high-confidence"),
-                           default=DEFAULTS["assignment_mode"])
-    subparser.add_argument("--min-posterior", type=float, default=DEFAULTS["min_posterior"])
-    subparser.add_argument("--min-posterior-margin", type=float, default=DEFAULTS["min_posterior_margin"])
+                           default=None)
+    subparser.add_argument("--min-posterior", type=float, default=None)
+    subparser.add_argument("--min-posterior-margin", type=float, default=None)
     subparser.add_argument("--r1-structure-policy", choices=("require", "if-present", "ignore"), default=None)
-    subparser.add_argument("--r1-structure-tag", default=DEFAULTS["r1_structure_tag"])
+    subparser.add_argument("--r1-structure-tag", default=None)
     subparser.add_argument("--r1-orientation", choices=("ignore", "same", "opposite"), default=None)
-    subparser.add_argument("--audit-level", choices=("summary", "full"), default=DEFAULTS["audit_level"],
+    subparser.add_argument("--audit-level", choices=("summary", "full"), default=None,
                            help="summary keeps production fields only; full retains EM/selection traces")
     subparser.add_argument("--stream-regions", dest="stream_regions", action="store_true", default=None,
                            help="Write each region to a temp shard then merge (default)")
@@ -159,28 +159,30 @@ def main(argv=None):
             print("scape2: no unambiguous 3′ STARsolo R1 profile in BAM header; "
                   "keeping configured R1 settings", file=sys.stderr)
     if args.options_json:
-        options.update(json.loads(args.options_json.read_text()))
+        try:
+            overrides = json.loads(args.options_json.read_text())
+            if not isinstance(overrides, dict):
+                raise ValueError("options JSON must contain an object")
+            options.update(overrides)
+        except (OSError, ValueError) as exc:
+            print(f"scape2: invalid options JSON: {exc}", file=sys.stderr)
+            return 1
     for name in ("gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
                  "assignment_mode", "min_posterior", "min_posterior_margin",
-                 "r1_structure_tag", "audit_level"):
-        options[name] = getattr(args, name)
-    for name in ("r1_structure_policy", "r1_orientation"):
+                 "r1_structure_tag", "audit_level", "r1_structure_policy", "r1_orientation",
+                 "stream_regions", "schedule_by_cost"):
         value = getattr(args, name)
         if value is not None:
             options[name] = value
-        elif not args.bam_paired:
-            options[name] = DEFAULTS[name]
-    if args.stream_regions is not None:
-        options["stream_regions"] = args.stream_regions
-    if args.schedule_by_cost is not None:
-        options["schedule_by_cost"] = args.schedule_by_cost
     if args.bam_paired:
+        if args.bam_r1 is not None:
+            parser().error("--bam-r1 cannot be combined with --bam")
         bam_r1 = bam_r2 = args.bam_paired
-        options["paired_bam_mode"] = True
     else:
         if args.bam_r1 is None:
             parser().error("--bam-r1 is required with --bam-r2; use --bam for one BAM")
         bam_r1, bam_r2 = args.bam_r1, args.bam_r2
+    options["paired_bam_mode"] = args.bam_paired is not None
     options["execution_device"] = args.device
 
     regions_path = args.regions
@@ -208,10 +210,8 @@ def main(argv=None):
             return 1
 
     try:
-        record = run(Inputs(regions_path, bam_r1, bam_r2, args.barcodes, args.tag),
+        record = run(Inputs(regions_path, bam_r1, bam_r2, args.barcodes, args.tag, args.gtf),
                      args.out, options, args.cores, args.seed)
-        if temp_dir is not None and args.out.is_dir():
-            shutil.copy2(regions_path, args.out / "prepared_regions.tsv")
     except Exception as exc:
         print(f"scape2: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

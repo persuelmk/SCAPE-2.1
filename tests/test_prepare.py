@@ -1,3 +1,4 @@
+import json
 import gzip
 import pysam
 import pytest
@@ -58,7 +59,7 @@ def test_chrom_mismatch_raises_helpful_error(tmp_path):
         extract_regions(gtf, allowed_chroms={"1", "2"})
 
 
-def test_one_step_run_with_gtf_filters_to_bam_chroms(tmp_path, monkeypatch):
+def test_one_step_run_with_gtf_filters_to_bam_chroms(tmp_path):
     gtf = tmp_path / "annot.gtf"
     gtf.write_text(
         'chr1\tHAVANA\texon\t100\t400\t.\t+\t.\tgene_type "lncRNA"; transcript_id "t1";\n'
@@ -69,16 +70,12 @@ def test_one_step_run_with_gtf_filters_to_bam_chroms(tmp_path, monkeypatch):
     with pysam.AlignmentFile(bam, "wb", header=header):
         pass
 
-    seen = {}
-
-    def fake_run(inputs, out, options, cores, seed):
-        seen["regions_text"] = inputs.regions.read_text()
-        out.mkdir(parents=True, exist_ok=False)
-        return dict(summary={"regions": 1}, wall_seconds=0.1)
-
-    monkeypatch.setattr(cli, "run", fake_run)
+    pysam.index(str(bam))
     outdir = tmp_path / "run_out"
     rc = cli.main(["run", "--gtf", str(gtf), "--bam", str(bam), "--out", str(outdir)])
     assert rc == 0
-    assert seen["regions_text"] == "chr1\t100\t400\t+\n"
-    assert (outdir / "prepared_regions.tsv").read_text() == "chr1\t100\t400\t+\n"
+    prepared = outdir / "prepared_regions.tsv"
+    assert prepared.read_text() == "chr1\t100\t400\t+\n"
+    manifest = json.loads((outdir / "run_record.json").read_text())["input_manifest"]
+    assert manifest["inputs"][0]["path"] == str(prepared.resolve())
+    assert manifest["gtf"]["path"] == str(gtf.resolve())

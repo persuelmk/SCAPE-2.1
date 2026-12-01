@@ -1,7 +1,7 @@
 """Production runner around the parity-verified per-region numerical core."""
 
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import gc
 import gzip
@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import shutil
 import time
 import zlib
 
@@ -29,6 +30,7 @@ class Inputs:
     bam_r2: Path
     barcodes: Path | None = None
     tag: str = "CB,UB"
+    gtf: Path | None = None
 
 
 def load_regions(path):
@@ -41,7 +43,8 @@ def load_regions(path):
             if len(fields) < 4:
                 raise ValueError(f"{path}:{number}: expected chrom, start, end, strand")
             chrom, start, end, strand = fields[:4]
-            int(start); int(end)
+            if not chrom or int(start) < 1 or int(end) < int(start):
+                raise ValueError(f"{path}:{number}: expected 1-based inclusive region coordinates")
             if strand not in {"+", "-"}:
                 raise ValueError(f"{path}:{number}: strand must be + or -")
             rows.append("\t".join((chrom, start, end, strand)))
@@ -71,6 +74,8 @@ def fingerprint(inputs, options, regions):
     payload = {
         "inputs": [identity(inputs.regions), identity(inputs.bam_r1), identity(inputs.bam_r2)],
         "barcodes": identity(inputs.barcodes) if inputs.barcodes else None,
+        "gtf": identity(inputs.gtf) if inputs.gtf else None,
+        "tag": inputs.tag,
         "options": options,
         "regions": regions,
         "schema": 1,
@@ -142,10 +147,14 @@ def run(inputs, outdir, options, cores=1, seed=0):
     options = validate(dict(options))
     regions = load_regions(inputs.regions)
     allowed_barcodes = load_barcodes(inputs.barcodes)
-    digest, manifest = fingerprint(inputs, options, regions)
-    options["cache_fingerprint"] = digest
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=False)
+    if inputs.gtf is not None:
+        prepared = outdir / "prepared_regions.tsv"
+        shutil.copy2(inputs.regions, prepared)
+        inputs = replace(inputs, regions=prepared)
+    digest, manifest = fingerprint(inputs, options, regions)
+    options["cache_fingerprint"] = digest
     stream = bool(options.get("stream_regions", True))
     schedule = bool(options.get("schedule_by_cost", True))
     shard_dir = outdir / "_shards" if stream else None
