@@ -117,7 +117,8 @@ def _add_quantify_args(subparser):
     subparser.add_argument("--deeppasta-python", help="Python executable for the DeepPASTA environment")
     subparser.add_argument("--deeppasta-species", choices=("Mouse", "Human"))
     subparser.add_argument("--deeppasta-threshold", type=float, default=0.5)
-    subparser.add_argument("--deeppasta-device", choices=("cpu", "cuda"), default="cpu")
+    subparser.add_argument("--deeppasta-device", choices=("cpu", "cuda"), default="cuda",
+                           help="DeepPASTA prediction device (default: cuda)")
     subparser.add_argument("--options-json", type=Path, help="Override advanced frozen options")
 
 

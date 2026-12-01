@@ -96,7 +96,10 @@ species weights and `bin/RNAshapes.gz`. Use the package versions required by
 that predictor and its model weights. The benchmark used PyTorch 2.0.1,
 NumPy 1.26.4, pandas 2.2.2, joblib 1.4.2 and scikit-learn 1.5.1.
 
-For example, on Linux CPU with Python 3.10:
+For GPU prediction, install a CUDA-enabled PyTorch build in the predictor
+environment and check that `torch.cuda.is_available()` is true there. The
+following Python 3.10 example installs CPU-only PyTorch for the explicit
+`--deeppasta-device cpu` option:
 
 ```bash
 python3.10 -m venv .venv-deeppasta
@@ -112,8 +115,10 @@ scape2 run --gtf annotation.gtf.gz --bam mapped.bam --out ./out_dp --cores 8 \
   --deeppasta-python /path/to/deeppasta-env/bin/python
 ```
 
-The filter is off by default. `--deeppasta-threshold` defaults to 0.5 and
-`--deeppasta-device` to CPU. Use a FASTA from the same build as the BAM.
+The filter is off by default. When enabled, DeepPASTA defaults to GPU
+(`--deeppasta-device cuda`) at threshold 0.5. Set `--deeppasta-device cpu`
+for CPU prediction. SCAPE2 quantification defaults to CPU independently
+of the DeepPASTA device. Use a FASTA from the same build as the BAM.
 With the filter enabled, `pas_candidates_scored.tsv` retains all scores.
 Final counts and the PAS matrix contain passing sites. Molecules previously
 hard-assigned to rejected sites are marked unassigned with their original PAS

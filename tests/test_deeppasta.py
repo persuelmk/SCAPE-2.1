@@ -37,3 +37,14 @@ def test_filtered_outputs_and_usage(tmp_path, monkeypatch, passed):
     with gzip.open(tmp_path / "molecule_assignments.tsv.gz", "rt") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
     assert [r["pas_id"] for r in rows] == ids[:passed] + ["UNASSIGNED"] * (2 - passed)
+
+
+def test_deeppasta_device_defaults_to_cuda_independent_of_quantification():
+    from scape2.cli import parser
+
+    args = ["run", "--regions", "regions.tsv", "--bam", "input.bam",
+            "--out", "output", "--deeppasta", "--cores", "24"]
+    parsed = parser().parse_args(args)
+    assert parsed.device == "cpu"
+    assert parsed.deeppasta_device == "cuda"
+    assert parser().parse_args(args + ["--deeppasta-device", "cpu"]).deeppasta_device == "cpu"
