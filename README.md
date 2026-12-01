@@ -2,13 +2,56 @@
 
 SCAPE2 is a clean, reproducible Python implementation of the `SCAPE-v2.1` single-cell alternative polyadenylation (APA) model.
 
-## Install
+## Installation
+
+SCAPE2 supports **Python 3.11–3.13**. Core runtime dependencies (`numpy`, `pysam`, `numba`) are installed automatically.
+
+### Option 1: Conda environment (Recommended)
 
 ```bash
-pip install -e '.[speed]'
+git clone https://github.com/persuelmk/SCAPE-2.1.git
+cd SCAPE-2.1
+
+conda create -n scape2 python=3.12 -y
+conda activate scape2
+
+pip install -e .
+scape2 --version
 ```
 
-Minimal runtime dependencies are NumPy, pysam, and Numba (used for default strict-order float64 likelihood prep and M-step). Single-thread BLAS/OpenMP defaults (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`) are set automatically in `scape2.cli` to avoid thread oversubscription during multi-core runs.
+> Tip: if `pysam` compilation fails on a minimal Linux system without zlib/htslib headers, install `pysam` via bioconda first:
+> ```bash
+> conda install -c conda-forge -c bioconda pysam -y
+> pip install -e .
+> ```
+
+### Option 2: Python `venv`
+
+```bash
+git clone https://github.com/persuelmk/SCAPE-2.1.git
+cd SCAPE-2.1
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -U pip
+pip install -e .
+scape2 --version
+```
+
+### Option 3: Direct one-line install from GitHub
+
+```bash
+pip install git+https://github.com/persuelmk/SCAPE-2.1.git
+```
+
+### Optional: Run unit tests
+
+```bash
+pip install -e '.[test]'
+pytest
+```
+
+Single-thread BLAS/OpenMP defaults (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`) are configured automatically inside `scape2.cli` to prevent thread oversubscription during multi-core runs.
 
 ## Quick Start
 
@@ -35,6 +78,7 @@ scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --c
 
 ### Input & Options Notes
 
+- **Output directory (`--out`)**: target output directory path (e.g. `./outdir`); must not already exist before running.
 - **Single-BAM mode (`--bam` / `--bam-paired`)**: separates mates by SAM read1/read2 flags and joins by read name. A recognized CeleScope-PE 3′ STARsolo header automatically supplies the R1 5′ clip and enables R1 direct PAS evidence; missing mates fall back to R2 only.
 - **Legacy two-BAM mode**: `--bam-r1` and `--bam-r2` remain available.
 - **Cell whitelist**: pass `--barcodes filtered/barcodes.tsv.gz` when explicit CB filtering is desired.
