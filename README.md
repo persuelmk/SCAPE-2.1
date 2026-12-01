@@ -86,6 +86,47 @@ scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --c
 - **Execution & memory defaults**: CPU multi-core (`--device cpu --cores N`), `--audit-level summary`, `--stream-regions`, and `--schedule-by-cost` are all enabled by default. Use `--audit-level full` only when debugging EM/selection traces.
 - **Main outputs**: `pas_candidates.tsv`, `pas_quantification.tsv`, `cell_pas_counts.tsv.gz`, `pasite.csv.gz`, `molecule_assignments.tsv.gz`, `read_pas_assignments.tsv.gz`, `region_qc.tsv`, `r1_seed_audit.tsv`, `run_summary.json`, `run_record.json`, `region_timing.json` (plus `prepared_regions.tsv` when using `--gtf`).
 
+## Optional DeepPASTA filter
+
+Install SCAPE2 as above. DeepPASTA runs in a separate Python environment
+that can import PyTorch, NumPy, pandas, joblib and scikit-learn. Use the
+DeepPASTA resource directory from Lriapa-Python
+(`src/lriapa/resources/deeppasta`), including `apa_polya_predictor/`, the
+species weights and `bin/RNAshapes.gz`. Use the package versions required by
+that predictor and its model weights. The benchmark used PyTorch 2.0.1,
+NumPy 1.26.4, pandas 2.2.2, joblib 1.4.2 and scikit-learn 1.5.1.
+
+For example, on Linux CPU with Python 3.10:
+
+```bash
+python3.10 -m venv .venv-deeppasta
+.venv-deeppasta/bin/python -m pip install torch==2.0.1 --index-url https://download.pytorch.org/whl/cpu
+.venv-deeppasta/bin/python -m pip install numpy==1.26.4 pandas==2.2.2 joblib==1.4.2 scikit-learn==1.5.1
+```
+
+```bash
+samtools faidx genome.fa  # once, if the FASTA has no index
+scape2 run --gtf annotation.gtf.gz --bam mapped.bam --out ./out_dp --cores 8 \
+  --deeppasta --fasta genome.fa --deeppasta-species Mouse \
+  --deeppasta-dir /path/to/lriapa/resources/deeppasta \
+  --deeppasta-python /path/to/deeppasta-env/bin/python
+```
+
+The filter is off by default. `--deeppasta-threshold` defaults to 0.5 and
+`--deeppasta-device` to CPU. Use a FASTA from the same build as the BAM.
+With the filter enabled, `pas_candidates_scored.tsv` retains all scores.
+Final counts and the PAS matrix contain passing sites. Molecules previously
+hard-assigned to rejected sites are marked unassigned with their original PAS
+ID in `pre_deeppasta_pas_id`. Posterior columns retain the original fitted
+model evidence.
+
+`pas_usage.tsv` reports pooled usage for each region. The `usage` column in
+`cell_pas_counts.tsv.gz` is normalized separately for each region and cell.
+Usage is the hard UMI count at a passing site divided by the total hard UMI
+count across passing sites in that group. With a positive denominator the
+values sum to 1. A sole passing site with hard support has usage 1. Groups
+with no retained hard UMIs have blank usage.
+
 ## Scientific Parity & Performance
 
 - Source of scientific truth: frozen `SCAPE-v2.1` commit `e43a33159203c89e9db7c348749d864c1a6b9883`.

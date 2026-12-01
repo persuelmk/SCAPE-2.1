@@ -82,7 +82,7 @@ def load_region_shard(path):
         return pickle.load(handle)
 
 
-def write_outputs(results,outdir,assignment_mode):
+def write_outputs(results,outdir,assignment_mode,*,deeppasta=None):
     """Preserve native logical schemas/order and default missing/rounding rules.
 
     ``results`` may be a list or a one-pass iterator (P3 shard merge).
@@ -97,9 +97,44 @@ def write_outputs(results,outdir,assignment_mode):
         qc.append(dict(region=r['region'],status=r['status'],n_molecules=r.get('n',0),**r.get('qc',{})))
         components.extend(r.get('all_candidates',[]));seeds.extend(r.get('seed_audit',[]))
         if r['status']!='ok':continue
-        candidates.extend(r['candidates']);molecules.extend(r['molecules']);reads.extend(r['reads'])
+        candidates.extend(r['candidates']);reads.extend(r['reads'])
+        if deeppasta is not None:
+            molecules.extend(dict(m, region=r['region']) for m in r['molecules'])
+        else:
+            molecules.extend(r['molecules'])
         for name,target in counts.items():
             for (cb,k),value in r[name].items():target[(r['region'],cb,k)]+=value
+    if deeppasta is not None:
+        from scape2.deeppasta import score_candidates
+        scores = score_candidates(candidates, out, deeppasta)
+        for c in candidates:
+            c["deeppasta_prob"] = scores[c["pas_id"]]
+            c["deeppasta_pass"] = c["deeppasta_prob"] >= deeppasta["threshold"]
+        _write_table(out / "pas_candidates_scored.tsv", candidates)
+        before = len(candidates)
+        candidates = [c for c in candidates if c["deeppasta_pass"]]
+        retained = {(c["region"], c["pas_id"]) for c in candidates}
+        retained_indices = {(c["region"], c["pas_index"]) for c in candidates}
+        for c in components:
+            if c["candidate_status"] == "retained" and (c["region"], c["pas_id"]) not in retained:
+                c.update(candidate_status="pruned", prune_reason="deeppasta")
+        for row in molecules + reads:
+            if row["assignment"] == "assigned" and (row["region"], row["pas_id"]) not in retained:
+                row.update(pre_deeppasta_pas_id=row["pas_id"], pas_id="UNASSIGNED",
+                           assignment="unassigned", unassigned_reason="deeppasta_filtered_pas")
+        for name, table in counts.items():
+            counts[name] = {key: value for key, value in table.items()
+                            if (key[0], key[2]) in retained_indices}
+        kept_per_region = Counter(c["region"] for c in candidates)
+        rejected_per_region = Counter(m["region"] for m in molecules
+                                      if m.get("unassigned_reason") == "deeppasta_filtered_pas")
+        for row in qc:
+            if row["status"] == "ok":
+                row["n_candidates_retained"] = kept_per_region[row["region"]]
+                row["n_unassigned"] += rejected_per_region[row["region"]]
+                if not row["n_candidates_retained"]:
+                    row["status"] = "deeppasta_no_pas"
+        n_ok = sum(row["status"] == "ok" for row in qc)
     for name,rows in [('pas_candidates.tsv',candidates),('pas_candidates_all.tsv',components),('r1_seed_audit.tsv',seeds),('molecule_assignments.tsv.gz',molecules),('read_pas_assignments.tsv.gz',reads),('region_qc.tsv',qc)]:_write_table(out/name,rows)
     candidate_map={(c['region'],c['pas_index']):c for c in candidates};matrix_ids={}
     for key,c in candidate_map.items():
@@ -109,7 +144,13 @@ def write_outputs(results,outdir,assignment_mode):
     for region,cb,k in sorted(set(hard)|set(expected)):
         key=(region,cb,k);value=hard.get(key,0.)
         count_rows.append(dict(region=region,cell_barcode=cb,pas_id=candidate_map[(region,k)]['pas_id'],hard_umi_count=value,direct_r1_count=counts['hard_direct_counts'].get(key,0.),r2_assigned_count=counts['hard_r2_counts'].get(key,0.),total_count=value,expected_umi_count=expected.get(key,0.),pas_matrix_id=matrix_ids[(region,k)]))
-    _write_table(out/'cell_pas_counts.tsv.gz',count_rows,COUNT_COLUMNS)
+    cell_columns = COUNT_COLUMNS
+    if deeppasta is not None:
+        from scape2.deeppasta import add_usage
+        _write_table(out / "pas_usage.tsv", add_usage(count_rows, candidates),
+                     ["region", "pas_id", "hard_umi_count", "usage"])
+        cell_columns = COUNT_COLUMNS + ["usage"]
+    _write_table(out/'cell_pas_counts.tsv.gz',count_rows,cell_columns)
     quant={};matrix=defaultdict(float);cells=set()
     for row in count_rows:
         q=quant.setdefault(row['pas_id'],dict(pas_id=row['pas_id'],direct_r1_count=0.,r2_assigned_count=0.,total_count=0.))
@@ -120,11 +161,16 @@ def write_outputs(results,outdir,assignment_mode):
     for pas in sorted({k[0] for k in matrix}):matrix_rows.append(dict(pas_id=pas,**{cb:int(matrix.get((pas,cb),0.)) if integral else matrix.get((pas,cb),0.) for cb in cells}))
     _write_table(out/'pasite.csv.gz',matrix_rows,['pas_id']+cells,sep=',')
     summary=dict(regions=n_regions,regions_ok=n_ok,pas_candidates=len(candidates),molecules=len(molecules),pas_candidates_pre_filter=len(components),r1_seeds=len(seeds),r1_seeds_pruned=sum(s.get('seed_status')=='model_pruned' for s in seeds),reads_reported=len(reads),assignment_mode=assignment_mode)
+    if deeppasta is not None:
+        summary["deeppasta"] = dict(input_pas=before, retained_pas=len(candidates),
+                                   removed_pas=before-len(candidates),
+                                   threshold=deeppasta["threshold"], species=deeppasta["species"],
+                                   unassigned_molecules=sum(rejected_per_region.values()))
     (out/'run_summary.json').write_text(json.dumps(summary,indent=2))
     return summary
 
 
-def write_outputs_from_shards(shard_paths,outdir,assignment_mode,*,cleanup=True):
+def write_outputs_from_shards(shard_paths,outdir,assignment_mode,*,cleanup=True,deeppasta=None):
     """Merge region shards in order; optionally delete each shard after load."""
     def _iter():
         for path in shard_paths:
@@ -132,7 +178,8 @@ def write_outputs_from_shards(shard_paths,outdir,assignment_mode,*,cleanup=True)
             yield load_region_shard(path)
             if cleanup:
                 path.unlink(missing_ok=True)
-    summary=write_outputs(_iter(),outdir,assignment_mode)
+    kwargs = {"deeppasta": deeppasta} if deeppasta is not None else {}
+    summary=write_outputs(_iter(),outdir,assignment_mode,**kwargs)
     if cleanup and shard_paths:
         parent=Path(shard_paths[0]).parent
         try:

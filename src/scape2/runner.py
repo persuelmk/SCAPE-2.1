@@ -187,7 +187,8 @@ def run(inputs, outdir, options, cores=1, seed=0):
     by_id = {exec_cases[i]["case_id"]: completed[i] for i in range(len(exec_cases))}
     if stream:
         shard_paths = [case["shard_path"] for case in ordered_cases]
-        summary = write_outputs_from_shards(shard_paths, outdir, options["assignment_mode"], cleanup=True)
+        kwargs = {"deeppasta": options["deeppasta"]} if options.get("deeppasta") else {}
+        summary = write_outputs_from_shards(shard_paths, outdir, options["assignment_mode"], cleanup=True, **kwargs)
         timings = []
         for case in ordered_cases:
             meta, elapsed = by_id[case["case_id"]]
@@ -197,7 +198,8 @@ def run(inputs, outdir, options, cores=1, seed=0):
             })
     else:
         results = [by_id[case["case_id"]][0] for case in ordered_cases]
-        summary = write_outputs(results, outdir, options["assignment_mode"])
+        kwargs = {"deeppasta": options["deeppasta"]} if options.get("deeppasta") else {}
+        summary = write_outputs(results, outdir, options["assignment_mode"], **kwargs)
         timings = []
         for case in ordered_cases:
             result, elapsed = by_id[case["case_id"]]

@@ -111,6 +111,13 @@ def _add_quantify_args(subparser):
                            help="On multi-core, submit long regions first (default)")
     subparser.add_argument("--no-schedule-by-cost", dest="schedule_by_cost", action="store_false",
                            help="Submit regions in file order even on multi-core")
+    subparser.add_argument("--deeppasta", action="store_true", help="Filter final PAS with DeepPASTA")
+    subparser.add_argument("--fasta", type=Path, help="Indexed genome FASTA for DeepPASTA")
+    subparser.add_argument("--deeppasta-dir", type=Path, help="Directory containing the predictor, weights and RNAshapes")
+    subparser.add_argument("--deeppasta-python", help="Python executable for the DeepPASTA environment")
+    subparser.add_argument("--deeppasta-species", choices=("Mouse", "Human"))
+    subparser.add_argument("--deeppasta-threshold", type=float, default=0.5)
+    subparser.add_argument("--deeppasta-device", choices=("cpu", "cuda"), default="cpu")
     subparser.add_argument("--options-json", type=Path, help="Override advanced frozen options")
 
 
@@ -184,6 +191,17 @@ def main(argv=None):
         bam_r1, bam_r2 = args.bam_r1, args.bam_r2
     options["paired_bam_mode"] = args.bam_paired is not None
     options["execution_device"] = args.device
+
+    if args.deeppasta:
+        from .deeppasta import settings
+        try:
+            options["deeppasta"] = settings(
+                args.fasta, args.deeppasta_dir, args.deeppasta_python,
+                args.deeppasta_species, args.deeppasta_threshold, args.deeppasta_device,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"scape2: {exc}", file=sys.stderr)
+            return 1
 
     regions_path = args.regions
     temp_dir = None
