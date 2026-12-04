@@ -238,9 +238,6 @@ def main(argv=None):
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-    if args.device == "cuda":
-        from .quantify._mstep_cuda import METRICS
-        (args.out / "gpu_metrics.json").write_text(json.dumps(METRICS, indent=2) + "\n")
     print(json.dumps({"out": str(args.out.resolve()), "summary": record["summary"], "wall_seconds": record["wall_seconds"]}, indent=2))
     return 0
 

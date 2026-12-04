@@ -16,11 +16,18 @@ import zlib
 from . import __version__
 from .config import validate
 from .quantify.output import (
+    _atomic_write_text,
+    _stat_identity,
+    cleanup_region_shards,
+    outdir_lock,
     quantify_region,
+    shard_directory_locks,
     write_outputs,
     write_outputs_from_shards,
     write_region_shard,
 )
+
+_PENDING_RUN_META = "_pending_run_meta.json"
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,77 @@ def _run(case):
     return result, elapsed
 
 
+def _capture_gpu_metrics(options):
+    if options.get("execution_device") == "cuda":
+        from .quantify._mstep_cuda import METRICS
+        return dict(METRICS)
+    return None
+
+
+def _finalize_run_locked(outdir, pending):
+    summary_path = outdir / "run_summary.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"cannot finalize run before merge commit: {summary_path}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    _atomic_write_text(outdir / "region_timing.json", json.dumps(pending["timings"], indent=2) + "\n")
+    if pending.get("gpu_metrics") is not None:
+        _atomic_write_text(outdir / "gpu_metrics.json", json.dumps(pending["gpu_metrics"], indent=2) + "\n")
+    wall = pending.get("wall_seconds")
+    if wall is None:
+        started_dt = datetime.fromisoformat(pending["run_record_base"]["started_utc"])
+        wall = max(0.0, (datetime.now(timezone.utc) - started_dt).total_seconds())
+    run_record = dict(pending["run_record_base"])
+    run_record["wall_seconds"] = wall
+    run_record["summary"] = summary
+    _atomic_write_text(outdir / "run_record.json", json.dumps(run_record, indent=2) + "\n")
+    _cleanup_pending_shards(outdir, pending)
+    return run_record
+
+
+def _cleanup_pending_shards(outdir, pending):
+    cleanup_region_shards(
+        pending["shard_paths"], expected_identities=pending["shard_identities"], _locks_held=True,
+    )
+    (outdir / _PENDING_RUN_META).unlink()
+
+
+def resume_finalization(outdir):
+    """Recover an interrupted streamed run using retained shards and pending metadata.
+
+    - If ``run_record.json`` already exists, completes any pending shard cleanup and returns it.
+    - If ``run_summary.json`` already exists, preserves the committed merge without rescoring
+      and finishes runner/CUDA metadata writes and shard cleanup.
+    - Otherwise re-runs the idempotent shard merge before finalizing.
+    """
+    outdir = Path(outdir).resolve()
+    with outdir_lock(outdir):
+        record_path = outdir / "run_record.json"
+        pending_path = outdir / _PENDING_RUN_META
+        if not pending_path.is_file():
+            if record_path.is_file():
+                return json.loads(record_path.read_text(encoding="utf-8"))
+            raise FileNotFoundError(f"no pending run metadata to resume: {pending_path}")
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        with shard_directory_locks(pending["shard_paths"]):
+            if record_path.is_file():
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                _cleanup_pending_shards(outdir, pending)
+                return record
+            if not (outdir / "run_summary.json").is_file():
+                opts = pending["run_record_base"]["input_manifest"]["options"]
+                kwargs = {"deeppasta": opts["deeppasta"]} if opts.get("deeppasta") else {}
+                write_outputs_from_shards(
+                    pending["shard_paths"],
+                    outdir,
+                    opts["assignment_mode"],
+                    cleanup=False,
+                    expected_identities=pending["shard_identities"],
+                    _lock_held=True,
+                    **kwargs,
+                )
+            return _finalize_run_locked(outdir, pending)
+
+
 def run(inputs, outdir, options, cores=1, seed=0):
     inputs = Inputs(**{k: Path(v) if v is not None and k != "tag" else v for k, v in asdict(inputs).items()})
     for path in (inputs.regions, inputs.bam_r1, inputs.bam_r2):
@@ -185,10 +263,18 @@ def run(inputs, outdir, options, cores=1, seed=0):
         with ProcessPoolExecutor(max_workers=cores) as pool:
             completed = list(pool.map(_run, exec_cases))
     by_id = {exec_cases[i]["case_id"]: completed[i] for i in range(len(exec_cases))}
+    gpu_metrics = _capture_gpu_metrics(options)
+    run_record_base = {
+        "schema_version": 1, "scape2_version": __version__, "started_utc": started,
+        "cores": cores, "seed": seed,
+        "python": platform.python_version(), "platform": platform.platform(),
+        "fingerprint": digest, "input_manifest": manifest,
+        "stream_regions": stream,
+        "schedule_by_cost": schedule and cores > 1,
+        "execution_order": [c["case_id"] for c in exec_cases],
+    }
     if stream:
-        shard_paths = [case["shard_path"] for case in ordered_cases]
-        kwargs = {"deeppasta": options["deeppasta"]} if options.get("deeppasta") else {}
-        summary = write_outputs_from_shards(shard_paths, outdir, options["assignment_mode"], cleanup=True, **kwargs)
+        shard_paths = [str(Path(case["shard_path"]).resolve()) for case in ordered_cases]
         timings = []
         for case in ordered_cases:
             meta, elapsed = by_id[case["case_id"]]
@@ -196,27 +282,47 @@ def run(inputs, outdir, options, cores=1, seed=0):
                 "case_id": case["case_id"], "region": case["region"], "seconds": elapsed,
                 "status": meta["status"], "cost": case.get("cost"),
             })
-    else:
-        results = [by_id[case["case_id"]][0] for case in ordered_cases]
         kwargs = {"deeppasta": options["deeppasta"]} if options.get("deeppasta") else {}
-        summary = write_outputs(results, outdir, options["assignment_mode"], **kwargs)
-        timings = []
-        for case in ordered_cases:
-            result, elapsed = by_id[case["case_id"]]
-            timings.append({
-                "case_id": case["case_id"], "region": case["region"], "seconds": elapsed,
-                "status": result["status"], "cost": case.get("cost"),
-            })
+        with outdir_lock(outdir), shard_directory_locks(shard_paths):
+            pre_identities = {str(Path(p)): list(_stat_identity(p)) for p in shard_paths}
+            pending = {
+                "run_record_base": run_record_base,
+                "timings": timings,
+                "gpu_metrics": gpu_metrics,
+                "shard_paths": shard_paths,
+                "shard_identities": pre_identities,
+            }
+            pending_path = outdir / _PENDING_RUN_META
+            _atomic_write_text(pending_path, json.dumps(pending, indent=2) + "\n")
+            write_outputs_from_shards(
+                shard_paths,
+                outdir,
+                options["assignment_mode"],
+                cleanup=False,
+                expected_identities=pre_identities,
+                _lock_held=True,
+                **kwargs,
+            )
+            pending["wall_seconds"] = time.perf_counter() - tick
+            _atomic_write_text(pending_path, json.dumps(pending, indent=2) + "\n")
+            return _finalize_run_locked(outdir, pending)
+
+    results = [by_id[case["case_id"]][0] for case in ordered_cases]
+    kwargs = {"deeppasta": options["deeppasta"]} if options.get("deeppasta") else {}
+    summary = write_outputs(results, outdir, options["assignment_mode"], **kwargs)
+    timings = []
+    for case in ordered_cases:
+        result, elapsed = by_id[case["case_id"]]
+        timings.append({
+            "case_id": case["case_id"], "region": case["region"], "seconds": elapsed,
+            "status": result["status"], "cost": case.get("cost"),
+        })
     wall = time.perf_counter() - tick
-    run_record = {
-        "schema_version": 1, "scape2_version": __version__, "started_utc": started,
-        "wall_seconds": wall, "cores": cores, "seed": seed,
-        "python": platform.python_version(), "platform": platform.platform(),
-        "fingerprint": digest, "input_manifest": manifest, "summary": summary,
-        "stream_regions": stream,
-        "schedule_by_cost": schedule and cores > 1,
-        "execution_order": [c["case_id"] for c in exec_cases],
-    }
-    (outdir / "run_record.json").write_text(json.dumps(run_record, indent=2) + "\n")
-    (outdir / "region_timing.json").write_text(json.dumps(timings, indent=2) + "\n")
+    run_record = dict(run_record_base)
+    run_record["wall_seconds"] = wall
+    run_record["summary"] = summary
+    _atomic_write_text(outdir / "region_timing.json", json.dumps(timings, indent=2) + "\n")
+    if gpu_metrics is not None:
+        _atomic_write_text(outdir / "gpu_metrics.json", json.dumps(gpu_metrics, indent=2) + "\n")
+    _atomic_write_text(outdir / "run_record.json", json.dumps(run_record, indent=2) + "\n")
     return run_record
