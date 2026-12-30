@@ -91,7 +91,7 @@ def run_fixed_k(state: EMState, prepared: PreparedLikelihoods, *, nround: int,
             row.update(log_joint=e.log_joint, responsibility=e.responsibility)
         try:
             if fixed_coordinates:
-                state = replace(state, weights=update_weights(e.responsibility))
+                state = replace(state, weights=update_weights(e.responsibility, molecule_weights=state.fixed.molecule_weights))
             else:
                 updated = m_step(state, prepared, e.responsibility, selected,
                                  _shape_validated=shape_validated)

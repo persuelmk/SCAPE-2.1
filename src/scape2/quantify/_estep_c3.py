@@ -63,10 +63,17 @@ def chunked(state, prepared, *, cached_log_joint=None, update_index=None,
         # Carry the exact running scalar into the next ordered cumulative sum.
         # Summing chunk totals would change reduction order and is forbidden.
         with np.errstate(all='ignore'):
-            terms=np.where(z==0.,0.,z*joint).ravel(order='C')
-            q=float(np.cumsum(np.concatenate((np.asarray([q]),terms)))[-1])
-            terms=np.where(z==0.,0.,-z*np.log(z)).ravel(order='C')
-            entropy=float(np.cumsum(np.concatenate((np.asarray([entropy]),terms)))[-1])
+            if f.molecule_weights is None:
+                terms=np.where(z==0.,0.,z*joint).ravel(order='C')
+                q=float(np.cumsum(np.concatenate((np.asarray([q]),terms)))[-1])
+                terms=np.where(z==0.,0.,-z*np.log(z)).ravel(order='C')
+                entropy=float(np.cumsum(np.concatenate((np.asarray([entropy]),terms)))[-1])
+            else:
+                mw=np.asarray(f.molecule_weights[start:end],dtype=np.float64)[:,None]
+                terms=np.where(z==0.,0.,mw*z*joint).ravel(order='C')
+                q=float(np.cumsum(np.concatenate((np.asarray([q]),terms)))[-1])
+                terms=np.where(z==0.,0.,-mw*z*np.log(z)).ravel(order='C')
+                entropy=float(np.cumsum(np.concatenate((np.asarray([entropy]),terms)))[-1])
         for row in likelihood.tolist():component.append(tuple(row[:k]));noise.append(row[-1])
         joint_rows=joint.tolist()
         if has_cache and not _cache_is_array(cached_log_joint):
@@ -108,8 +115,13 @@ def _arrays_single_pass(state, prepared, lookup, weights, n, k, has_cache,
         shifted=np.exp(joint-maxima[:,None])
         scales=np.cumsum(shifted,axis=1)[:,-1]
         z=shifted/scales[:,None]
-        q=float(np.cumsum(np.where(z==0.,0.,z*joint).ravel(order='C'))[-1])
-        entropy=float(np.cumsum(np.where(z==0.,0.,-z*np.log(z)).ravel(order='C'))[-1])
+        if state.fixed.molecule_weights is None:
+            q=float(np.cumsum(np.where(z==0.,0.,z*joint).ravel(order='C'))[-1])
+            entropy=float(np.cumsum(np.where(z==0.,0.,-z*np.log(z)).ravel(order='C'))[-1])
+        else:
+            mw=np.asarray(state.fixed.molecule_weights,dtype=np.float64)[:,None]
+            q=float(np.cumsum(np.where(z==0.,0.,mw*z*joint).ravel(order='C'))[-1])
+            entropy=float(np.cumsum(np.where(z==0.,0.,-mw*z*np.log(z)).ravel(order='C'))[-1])
         bound=q+entropy
     error='ValueError' if math.isnan(bound) else None
     empty=()

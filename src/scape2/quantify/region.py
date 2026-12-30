@@ -7,8 +7,9 @@ from scape2.evidence.geometry import legacy_anchor,strand_matches
 def identity_present(value):
     return value not in (None, "", "-", ".", "NA")
 from scape2.candidates.direct import direct_pas
-from .model_selection import run_selection
-from .em import state_from_case,prepare_likelihoods,e_step
+from .model_selection import data_windows, run_selection
+from .em import state_from_case, prepare_likelihoods, e_step
+from ._likelihood_prep_c1 import score_selected_components_chunked
 
 def tag(read,key):
     try:return str(read.get_tag(key))
@@ -86,6 +87,59 @@ def read_evidence(case):
     return rows,reads,relations
 
 def _present(value):return value is not None and not (isinstance(value,float) and math.isnan(value))
+
+
+def _canon_geom(value):
+    if value is None:
+        return None
+    fv = float(value)
+    return None if math.isnan(fv) else fv
+
+
+def _deduplicate_molecules(molecules):
+    """Collapse molecules with identical (x, l, r, s, known_pa) geometry."""
+    unique = []
+    counts = []
+    index_by_key = {}
+    inverse = np.empty(len(molecules), dtype=np.int64)
+    for i, m in enumerate(molecules):
+        key = (
+            _canon_geom(m['x']),
+            _canon_geom(m['l']),
+            _canon_geom(m['r']),
+            _canon_geom(m['s']),
+            _canon_geom(m['known_pa']),
+        )
+        idx = index_by_key.get(key)
+        if idx is None:
+            idx = len(unique)
+            index_by_key[key] = idx
+            unique.append(m)
+            counts.append(1.0)
+        else:
+            counts[idx] += 1.0
+        inverse[i] = idx
+    return unique, counts, inverse
+
+
+def _effective_em_cap(options, n_beta, n_theta):
+    """Upper bound on EM rows respecting both count and cube+raw RAM caps."""
+    caps = []
+    max_em = options.get('max_em_molecules', 25000)
+    if max_em:
+        caps.append(int(max_em))
+    max_cube_mb = options.get('max_likelihood_cube_mb', 512)
+    if max_cube_mb:
+        # Account for both cube (n_beta, N, G) and raw (N, G) float64 allocations.
+        bytes_per_row = max(1, (int(n_beta) + 1) * int(n_theta) * 8)
+        mem_cap = int((float(max_cube_mb) * 1024 * 1024) // bytes_per_row)
+        if mem_cap < 1:
+            raise ValueError(
+                f"max_likelihood_cube_mb={max_cube_mb} MiB cannot fit one likelihood row "
+                f"({bytes_per_row} bytes for the cube and raw matrix)"
+            )
+        caps.append(mem_cap)
+    return min(caps) if caps else None
 def nearby(direct,seed,position,o):
     if seed is not None and 'interval_start' in seed and 'interval_end' in seed:
         return [r for r in direct if seed['interval_start']<=int(r['direct_pas'])<=seed['interval_end']]
@@ -133,17 +187,48 @@ def infer_region(case):
             for r in frame:r[field]=math.nan if r[field] is None else float(r[field])
     for r in frame:r['r2_start_model']=r['r2_start']+150;r['pa_site_model']=r['pa_site']+150
     length=max(int(max(r['r2_start_model'] for r in frame)+max(r['r2_len'] for r in frame)+50),right-left+1+300,1000);minimum=min(r['r2_len'] for r in frame)
-    fixed=dict(molecules=[dict(id=r['qname'],x=int(r['r2_start_model']),l=int(r['r2_len']),r=float(r['r1_len']),s=float(r['polya_len']),known_pa=float(r['pa_site_model'])) for r in frame],theta=list(range(int(minimum),length,9)),beta_grid=list(np.arange(9.,73.,9.)),theta_step=9.,min_theta=float(min(minimum,min(alpha)) if alpha else minimum),L=float(length),mu=300.,sigma=50.,max_tail=150.,tail_lengths=case['la_dis_arr'],tail_weights=case['pmf_la_dis_arr'],protected=None)
+    all_molecules=[dict(id=r['qname'],x=int(r['r2_start_model']),l=int(r['r2_len']),r=float(r['r1_len']),s=float(r['polya_len']),known_pa=float(r['pa_site_model'])) for r in frame]
+    base_fixed=dict(molecules=all_molecules,theta=list(range(int(minimum),length,9)),beta_grid=list(np.arange(9.,73.,9.)),theta_step=9.,min_theta=float(min(minimum,min(alpha)) if alpha else minimum),L=float(length),mu=300.,sigma=50.,max_tail=150.,tail_lengths=case['la_dis_arr'],tail_weights=case['pmf_la_dis_arr'],protected=None)
     cfg=dict(min_k=o['n_min_apa'],max_k=max(o['n_max_apa'],len(alpha)),min_pa_gap=o['min_pa_gap'],min_ws=.01,seeds=alpha,seed_weights=[s['endpoint_umi_support'] for s in seeds],competitive=True)
-    modelcase=dict(fixed=fixed,selection=cfg,numpy_seed=zlib.crc32(region.encode())&0xffffffff,python_seed=case['python_seed'],region=dict(start0=left-1,end0=right,strand=strand),audit_level=audit_level)
+
+    use_dedup=(audit_level!='full') and bool(o.get('dedup_em_molecules',True))
+    cap=None if audit_level=='full' else _effective_em_cap(o,len(base_fixed['beta_grid']),len(base_fixed['theta']))
+    unique_molecules=unique_counts=inverse=None
+    used_subsample=False
+    windows_override=None
+
+    if use_dedup:
+        unique_molecules,unique_counts,inverse=_deduplicate_molecules(all_molecules)
+        if cap is not None and len(unique_molecules)>cap:
+            used_subsample=True
+            sub_seed=(zlib.crc32((region+'|subsample').encode())&0xffffffff)^(int(case.get('python_seed',0))&0xffffffff)
+            sub_idx=np.sort(np.random.default_rng(sub_seed).choice(len(all_molecules),size=cap,replace=False))
+            sub_unique,sub_counts,_=_deduplicate_molecules([all_molecules[int(i)] for i in sub_idx])
+            em_fixed=dict(base_fixed,molecules=sub_unique,molecule_weights=sub_counts)
+        else:
+            em_fixed=dict(base_fixed,molecules=unique_molecules,molecule_weights=unique_counts)
+    elif cap is not None and len(all_molecules)>cap:
+        used_subsample=True
+        sub_seed=(zlib.crc32((region+'|subsample').encode())&0xffffffff)^(int(case.get('python_seed',0))&0xffffffff)
+        sub_idx=np.sort(np.random.default_rng(sub_seed).choice(len(all_molecules),size=cap,replace=False))
+        em_fixed=dict(base_fixed,molecules=[all_molecules[int(i)] for i in sub_idx])
+    else:
+        em_fixed=base_fixed
+
+    modelcase=dict(fixed=em_fixed,selection=cfg,numpy_seed=zlib.crc32(region.encode())&0xffffffff,python_seed=case['python_seed'],region=dict(start0=left-1,end0=right,strand=strand),audit_level=audit_level)
     if audit_level=='full':
         audit['model_input']=copy.deepcopy(modelcase)
-    dummy=dict(fixed=fixed,state=dict(ids=['PAS_0'],alpha=[fixed['theta'][0]],beta=[9.],weights=[.9,.1]))
+    dummy=dict(fixed=em_fixed,state=dict(ids=['PAS_0'],alpha=[em_fixed['theta'][0]],beta=[9.],weights=[.9,.1]))
     prepared=prepare_likelihoods(
         state_from_case(dummy).fixed,
         materialize_tuples=(audit_level=='full'),
     )
-    try:selection=run_selection(modelcase,prepared=prepared,audit_level=audit_level)
+    try:
+        if used_subsample:
+            win_fixed=dict(base_fixed,molecules=unique_molecules,molecule_weights=unique_counts) if use_dedup else base_fixed
+            windows_override=data_windows(win_fixed)
+            modelcase['windows']=windows_override
+        selection=run_selection(modelcase,prepared=prepared,audit_level=audit_level)
     except (TypeError,ValueError):
         result['status']='inference_failed';return audit
     if audit_level=='full':
@@ -156,10 +241,21 @@ def infer_region(case):
     returned=selection['returned']
     if returned is None:result['status']='inference_failed';return audit
     state=returned['state'];audit['fitted_model']=dict(alpha=state['alpha'],beta=state['beta'],weights=state['weights'],lb=returned.get('lb'),bic=returned.get('bic'),iterations=returned.get('iterations'),converged=returned.get('converged'),termination=returned.get('termination'))
-    z_full=np.asarray(e_step(
-        state_from_case(dict(fixed=fixed,state=state)),prepared,
-        arrays_only=(audit_level!='full'),
-    ).responsibility)
+    if used_subsample:
+        del prepared
+        if use_dedup:
+            score_fixed=state_from_case(dict(fixed=dict(base_fixed,molecules=unique_molecules),state=state)).fixed
+            z_unique=score_selected_components_chunked(score_fixed,state['alpha'],state['beta'],state['weights'])
+            z_full=z_unique[inverse]
+        else:
+            score_fixed=state_from_case(dict(fixed=base_fixed,state=state)).fixed
+            z_full=score_selected_components_chunked(score_fixed,state['alpha'],state['beta'],state['weights'])
+    else:
+        z_em=np.asarray(e_step(
+            state_from_case(dict(fixed=em_fixed,state=state)),prepared,
+            arrays_only=(audit_level!='full'),
+        ).responsibility)
+        z_full=z_em[inverse] if inverse is not None else z_em
     relative=np.asarray(state['alpha'])-150;genomic_full=left+relative-1 if strand=='+' else right-relative+1
     valid=np.where((genomic_full>=left)&(genomic_full<=right))[0];invalid=np.where((genomic_full<left)|(genomic_full>right))[0]
     if not len(valid):result['status']='no_valid_pas';return audit

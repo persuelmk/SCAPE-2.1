@@ -12,11 +12,19 @@ from .em import state_from_case, prepare_likelihoods, e_step
 from .single_pas import run_fixed_k
 
 
-def legacy_bic(log_joint, responsibility):
+def legacy_bic(log_joint, responsibility, molecule_weights=None):
     z=np.asarray(responsibility,dtype=float);joint=np.asarray(log_joint,dtype=float)
     with np.errstate(all='ignore'):
-        terms=z*joint;terms[z==0]=0
-        q=float(np.sum(terms));n=z.shape[0];k=z.shape[1]-1;p=3*k+1
+        if molecule_weights is None:
+            terms=z*joint;terms[z==0]=0
+            q=float(np.sum(terms));n=z.shape[0]
+        else:
+            mw=np.asarray(molecule_weights,dtype=float)
+            if mw.ndim!=1 or mw.shape[0]!=z.shape[0]:
+                raise ValueError('molecule_weights length must match responsibility rows')
+            terms=mw[:,None]*z*joint;terms[z==0]=0
+            q=float(np.sum(terms));n=float(np.sum(mw))
+        k=z.shape[1]-1;p=3*k+1
         score=float(-2*q+p*np.log(n))
     return {'q':q,'N':n,'K':k,'p':p,'bic':score}
 
@@ -57,9 +65,15 @@ def schedule(k,nround,rng):
 def data_windows(fixed):
     """Coverage-window preprocessing for the existing legacy initializer."""
     length=int(fixed['L']);coverage=np.zeros(length)
-    for m in fixed['molecules']:
-        idx=int(m['x'])-1+np.arange(int(m['l']))
-        coverage[idx]+=1
+    mw=fixed.get('molecule_weights')
+    if mw is None:
+        for m in fixed['molecules']:
+            idx=int(m['x'])-1+np.arange(int(m['l']))
+            coverage[idx]+=1
+    else:
+        for m,w in zip(fixed['molecules'],mw):
+            idx=int(m['x'])-1+np.arange(int(m['l']))
+            coverage[idx]+=float(w)
     sigma=max(1.,5.*fixed['theta_step']);radius=int(4*sigma+.5)
     offsets=np.arange(-radius,radius+1);weights=np.exp(-.5/sigma**2*offsets**2);weights/=weights.sum()
     padded=np.pad(coverage,(radius,radius),mode='edge')
@@ -155,7 +169,9 @@ def run_selection(case, *, prepared=None, audit_level=None):
     seeds=config.get('seeds',[]);grid=np.asarray(fixed['theta'])
     snapped=[float(grid[np.argmin(abs(grid-v))]) for v in sorted(seeds)]
     fixed['protected']=snapped or None
-    windows=data_windows(fixed)
+    windows=case['windows'] if case.get('windows') is not None else data_windows(fixed)
+    mol_weights=fixed.get('molecule_weights')
+    n_effective=int(round(sum(mol_weights))) if mol_weights is not None else len(fixed['molecules'])
     dummy={'fixed':fixed,'state':{'ids':['PAS_0'],'alpha':[fixed['theta'][0]],'beta':[fixed['beta_grid'][0]],'weights':[.9,.1]}}
     if prepared is None:
         prepared=prepare_likelihoods(
@@ -167,7 +183,7 @@ def run_selection(case, *, prepared=None, audit_level=None):
     trials=[];per_k=[]
     def fit(alpha,beta,weights,coordinates_fixed=False):
         k=len(alpha);state_dict={'ids':[f'PAS_{i}' for i in range(k)],'alpha':list(map(float,alpha)),'beta':list(map(float,beta)),'weights':list(map(float,weights))}
-        trial={'initial':state_dict,'state':None,'bic':None,'q':None,'p':3*k+1,'N':len(fixed['molecules']),'iterations':0,'converged':False,'termination':'NOT_STARTED','schedule':[]}
+        trial={'initial':state_dict,'state':None,'bic':None,'q':None,'p':3*k+1,'N':n_effective,'iterations':0,'converged':False,'termination':'NOT_STARTED','schedule':[]}
         update=schedule(k,200 if coordinates_fixed else 50,py)
         if level=='full':trial['schedule']=update
         state=state_from_case({'fixed':fixed,'state':state_dict})
@@ -176,7 +192,7 @@ def run_selection(case, *, prepared=None, audit_level=None):
         trial.update(iterations=final['iterations'],converged=final['converged'],termination=final['termination_reason'])
         if not final['legacy_returned']:
             trial['termination']='EM_FAILURE';return trial,None
-        finalstate=final['state'];trial.update(state=finalstate,**{key:value for key,value in legacy_bic(last['log_joint'],last['responsibility']).items() if key!='K'},lb=[t['pre_update_elbo'] for t in result['trace'] if t['pre_update_elbo'] is not None])
+        finalstate=final['state'];trial.update(state=finalstate,**{key:value for key,value in legacy_bic(last['log_joint'],last['responsibility'],molecule_weights=mol_weights).items() if key!='K'},lb=[t['pre_update_elbo'] for t in result['trace'] if t['pre_update_elbo'] is not None])
         if not coordinates_fixed and seeds:
             initially_protected=np.isin(alpha,snapped)
             if any(any(abs(a-s)<config['min_pa_gap'] for s in seeds) for a,protected in zip(finalstate['alpha'],initially_protected) if not protected):
@@ -185,7 +201,7 @@ def run_selection(case, *, prepared=None, audit_level=None):
     for order,k in enumerate(candidates):
         current=[]
         for trial_index in range(5):
-            t={'initial':None,'state':None,'bic':None,'q':None,'p':3*k+1,'N':len(fixed['molecules']),'iterations':0,'converged':False,'termination':'INITIALIZATION_FAILURE','schedule':[]}
+            t={'initial':None,'state':None,'bic':None,'q':None,'p':3*k+1,'N':n_effective,'iterations':0,'converged':False,'termination':'INITIALIZATION_FAILURE','schedule':[]}
             try:
                 weights=rng.uniform(size=k+1)+1;weights[k]-=1;weights/=weights.sum()
                 alpha,beta=initialize_components(k,fixed,windows,config,rng)

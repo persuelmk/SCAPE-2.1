@@ -48,6 +48,7 @@ class FixedInputs:
     tail_lengths: tuple[float, ...] | None = None
     tail_weights: tuple[float, ...] | None = None
     protected: tuple[float, ...] | None = None
+    molecule_weights: tuple[float, ...] | None = None
 
     def __post_init__(self):
         if not self.molecules or not self.theta or not self.beta_grid:
@@ -58,6 +59,11 @@ class FixedInputs:
             raise ValueError('invalid beta grid or theta step')
         if len(self.theta) < 2 * math.ceil(3 * max(self.beta_grid) / self.theta_step):
             raise ValueError('grid too short for legacy smoothing boundary contract')
+        if self.molecule_weights is not None:
+            if len(self.molecule_weights) != len(self.molecules):
+                raise ValueError('molecule_weights length must match molecules')
+            if any(not math.isfinite(w) or w <= 0.0 for w in self.molecule_weights):
+                raise ValueError('molecule_weights must be finite and strictly positive')
 
 
 @dataclass(frozen=True)
@@ -181,6 +187,7 @@ def state_from_case(case: dict) -> EMState:
         tail_lengths=None if f['tail_lengths'] is None else tuple(f['tail_lengths']),
         tail_weights=None if f['tail_weights'] is None else tuple(f['tail_weights']),
         protected=None if f['protected'] is None else tuple(f['protected']),
+        molecule_weights=None if f.get('molecule_weights') is None else tuple(float(w) for w in f['molecule_weights']),
     )
     s = case['state']
     return EMState(tuple(s['ids']), tuple(map(float, s['alpha'])),
@@ -241,11 +248,12 @@ def _shape(state: EMState, prepared: PreparedLikelihoods) -> None:
 def _immutable_shape_inputs(state: EMState, prepared: PreparedLikelihoods) -> bool:
     """Only deeply immutable shape inputs may reuse fixed-K validation."""
     f = state.fixed
+    weights_ok = f.molecule_weights is None or type(f.molecule_weights) is tuple
     if prepared.cube_array is not None and not prepared.cube:
         return (type(f.molecules) is tuple and type(f.theta) is tuple and
-                type(f.beta_grid) is tuple)
+                type(f.beta_grid) is tuple and weights_ok)
     return (type(f.molecules) is tuple and type(f.theta) is tuple and
-            type(f.beta_grid) is tuple and type(prepared.raw) is tuple and
+            type(f.beta_grid) is tuple and weights_ok and type(prepared.raw) is tuple and
             all(type(row) is tuple for row in prepared.raw) and
             type(prepared.cube) is tuple and
             all(type(matrix) is tuple and all(type(row) is tuple for row in matrix)
@@ -276,17 +284,33 @@ def _grid_arrays(fixed: FixedInputs) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
-def update_weights(responsibility) -> tuple[float, ...]:
+def update_weights(responsibility, molecule_weights=None) -> tuple[float, ...]:
     """Column means of responsibilities (N×(K+1)); accepts tuples or ndarray."""
     if isinstance(responsibility, np.ndarray):
         z = _responsibility_array(responsibility)
         if z.ndim != 2 or z.shape[0] == 0:
             raise ValueError('nonempty rectangular responsibility matrix required')
-        from ._mstep_c1 import column_means_ltr
-        return tuple(float(v) for v in column_means_ltr(z))
+        if molecule_weights is None:
+            from ._mstep_c1 import column_means_ltr
+            return tuple(float(v) for v in column_means_ltr(z))
+        mw = np.ascontiguousarray(molecule_weights, dtype=np.float64)
+        if mw.ndim != 1 or mw.shape[0] != z.shape[0]:
+            raise ValueError('molecule_weights length must match responsibility rows')
+        if not np.isfinite(mw).all() or np.any(mw <= 0.0):
+            raise ValueError('molecule_weights must be finite and strictly positive')
+        from ._mstep_c1 import weighted_column_means_ltr
+        return tuple(float(v) for v in weighted_column_means_ltr(z, mw))
     if not responsibility or not responsibility[0] or any(len(row) != len(responsibility[0]) for row in responsibility):
         raise ValueError('nonempty rectangular responsibility matrix required')
-    return tuple(sum(row[j] for row in responsibility) / len(responsibility) for j in range(len(responsibility[0])))
+    if molecule_weights is None:
+        return tuple(sum(row[j] for row in responsibility) / len(responsibility) for j in range(len(responsibility[0])))
+    if len(molecule_weights) != len(responsibility):
+        raise ValueError('molecule_weights length must match responsibility rows')
+    mw_tuple = tuple(float(w) for w in molecule_weights)
+    if any(not math.isfinite(w) or w <= 0.0 for w in mw_tuple):
+        raise ValueError('molecule_weights must be finite and strictly positive')
+    total_w = sum(mw_tuple)
+    return tuple(sum(mw_tuple[i] * row[j] for i, row in enumerate(responsibility)) / total_w for j in range(len(responsibility[0])))
 
 
 def _eligible_theta_indices(state: EMState, k: int) -> tuple[int, ...]:
@@ -317,17 +341,24 @@ def m_step_reference(state: EMState, prepared: PreparedLikelihoods, responsibili
         raise ValueError('responsibility matrix requires N by K+1 including noise')
     if not prepared.cube:
         raise ValueError('m_step_reference requires nested cube tuples')
-    weights = update_weights(responsibility)
+    weights = update_weights(responsibility, molecule_weights=f.molecule_weights)
     eligible = _eligible_theta_indices(state, k)
     if not eligible:
         raise ValueError('empty parameter support')
     objectives = []
     positions = []
+    mw = f.molecule_weights
     for matrix in prepared.cube:
-        scores = [
-            sum(row[k] * matrix[i][j] for i, row in enumerate(responsibility) if row[k] > 0)
-            for j in eligible
-        ]
+        if mw is None:
+            scores = [
+                sum(row[k] * matrix[i][j] for i, row in enumerate(responsibility) if row[k] > 0)
+                for j in eligible
+            ]
+        else:
+            scores = [
+                sum((mw[i] * row[k]) * matrix[i][j] for i, row in enumerate(responsibility) if row[k] > 0)
+                for j in eligible
+            ]
         index = _argmax(scores)
         objectives.append(scores[index])
         positions.append(f.theta[eligible[index]])
@@ -361,11 +392,11 @@ def m_step(state: EMState, prepared: PreparedLikelihoods, responsibility, k: int
         z = _responsibility_array(responsibility)
         if z.shape != (len(f.molecules), K + 1):
             raise ValueError('responsibility matrix requires N by K+1 including noise')
-        weights = update_weights(z)
+        weights = update_weights(z, molecule_weights=f.molecule_weights)
     else:
         if len(responsibility) != len(f.molecules) or any(len(row) != K + 1 for row in responsibility):
             raise ValueError('responsibility matrix requires N by K+1 including noise')
-        weights = update_weights(responsibility)
+        weights = update_weights(responsibility, molecule_weights=f.molecule_weights)
         z = _responsibility_array(responsibility)
     eligible = _eligible_theta_indices(state, k)
     if not eligible:
@@ -376,7 +407,11 @@ def m_step(state: EMState, prepared: PreparedLikelihoods, responsibility, k: int
     else:
         from ._mstep_c1 import select_alpha_beta
 
-    z_k = np.ascontiguousarray(z[:, k])
+    if f.molecule_weights is None:
+        z_k = np.ascontiguousarray(z[:, k])
+    else:
+        mw = np.asarray(f.molecule_weights, dtype=np.float64)
+        z_k = np.ascontiguousarray(z[:, k] * mw)
     cube = _cube_ndarray(prepared)
     eligible_arr = np.asarray(eligible, dtype=np.int64)
     theta, beta_grid = _grid_arrays(f)

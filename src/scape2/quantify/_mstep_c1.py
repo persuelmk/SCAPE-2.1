@@ -38,6 +38,37 @@ def column_means_ltr(z: np.ndarray) -> np.ndarray:
 
 
 @njit(cache=True, fastmath=False, parallel=False, error_model="numpy")
+def weighted_column_means_ltr(z: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Weighted per-column means with Neumaier sums over ascending rows."""
+    n, cols = z.shape
+    total_w = 0.0
+    cw = 0.0
+    for i in range(n):
+        wi = weights[i]
+        t = total_w + wi
+        if abs(total_w) >= abs(wi):
+            cw = cw + ((total_w - t) + wi)
+        else:
+            cw = cw + ((wi - t) + total_w)
+        total_w = t
+    denom = total_w + cw
+    out = np.empty(cols, dtype=np.float64)
+    for j in range(cols):
+        total = 0.0
+        c = 0.0
+        for i in range(n):
+            x = weights[i] * z[i, j]
+            t = total + x
+            if abs(total) >= abs(x):
+                c = c + ((total - t) + x)
+            else:
+                c = c + ((x - t) + total)
+            total = t
+        out[j] = (total + c) / denom
+    return out
+
+
+@njit(cache=True, fastmath=False, parallel=False, error_model="numpy")
 def _argmax_strict(values: np.ndarray) -> int:
     """Match em._argmax: first NaN wins; otherwise first maximum index."""
     n = values.shape[0]

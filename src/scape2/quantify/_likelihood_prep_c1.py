@@ -152,20 +152,20 @@ def fill_raw_likelihoods(
 
 
 @njit(cache=True, fastmath=False, parallel=False, error_model="numpy")
-def smooth_raw_to_log(
+def smooth_raw_to_log_into(
     raw: np.ndarray,
     offsets: np.ndarray,
     flat_indices: np.ndarray,
     flat_weights: np.ndarray,
     tiny: float,
-) -> np.ndarray:
+    out: np.ndarray,
+) -> None:
     """Apply P3C column geometry; log(max(sum, tiny)) with scalar libm log.
 
     Weighted sum is left-to-right ``+=`` matching ``np.cumsum(...)[:, -1]`` in
     ``_likelihood_prep._smooth_batch`` (not CPython Neumaier ``sum``).
     """
     n, g = raw.shape
-    out = np.empty((n, g), dtype=np.float64)
     # Keep the per-cell weighted reduction order unchanged, but traverse
     # contiguous rows rather than revisiting every row for each column.
     for i in range(n):
@@ -190,7 +190,20 @@ def smooth_raw_to_log(
                 out[i, j] = -math.inf
             else:
                 out[i, j] = math.nan
+
+@njit(cache=True, fastmath=False, parallel=False, error_model="numpy")
+def smooth_raw_to_log(
+    raw: np.ndarray,
+    offsets: np.ndarray,
+    flat_indices: np.ndarray,
+    flat_weights: np.ndarray,
+    tiny: float,
+) -> np.ndarray:
+    """Return the smoothed log-likelihood matrix."""
+    out = np.empty(raw.shape, dtype=np.float64)
+    smooth_raw_to_log_into(raw, offsets, flat_indices, flat_weights, tiny, out)
     return out
+
 
 
 def _geometry_csr(width: int, beta: float, step: float):
@@ -250,13 +263,119 @@ def prepare_likelihood_arrays(fixed) -> tuple[np.ndarray, np.ndarray, float]:
     cube = np.empty((n_beta, n, g), dtype=np.float64)
     for b, beta in enumerate(fixed.beta_grid):
         offsets, idxs, wts = _geometry_csr(g, float(beta), float(fixed.theta_step))
-        loglik = smooth_raw_to_log(raw, offsets, idxs, wts, tiny)
-        # smooth_raw_to_log already returns float64 and applies the floor.
-        # The removed Python post-pass only assigned floor_log to entries
-        # already equal to that same floor_log (a numerical no-op).
-        cube[b] = loglik
+        smooth_raw_to_log_into(raw, offsets, idxs, wts, tiny, cube[b])
     noise = noise_likelihood(fixed.L, fixed.max_tail, log=True)
     return np.ascontiguousarray(raw), np.ascontiguousarray(cube), float(noise)
+
+
+@njit(cache=True, fastmath=False, parallel=False, error_model="numpy")
+def smooth_selected_to_log(
+    raw: np.ndarray,
+    offsets: np.ndarray,
+    flat_indices: np.ndarray,
+    flat_weights: np.ndarray,
+    tiny: float,
+) -> np.ndarray:
+    """Apply P3C column geometry to K selected (beta_k, theta_k) columns only."""
+    n = raw.shape[0]
+    k = offsets.shape[0] - 1
+    out = np.empty((n, k), dtype=np.float64)
+    for i in range(n):
+        for c in range(k):
+            start = offsets[c]
+            end = offsets[c + 1]
+            total = 0.0
+            for t in range(start, end):
+                total = total + raw[i, flat_indices[t]] * flat_weights[t]
+            if math.isnan(total):
+                clipped = total
+            elif total >= tiny:
+                clipped = total
+            else:
+                clipped = tiny
+            if clipped > 0.0:
+                out[i, c] = math.log(clipped)
+            elif clipped == 0.0:
+                out[i, c] = -math.inf
+            else:
+                out[i, c] = math.nan
+    return out
+
+
+def score_selected_components_chunked(
+    fixed,
+    alpha,
+    beta,
+    weights,
+    *,
+    chunk_bytes: int = 32 * 1024 * 1024,
+) -> np.ndarray:
+    """Compute exact E-step responsibilities for fixed (alpha, beta, weights) in bounded RAM.
+
+    Evaluates only the K fitted (alpha_k, beta_k) columns + noise without
+    allocating the full (n_beta, N, G) likelihood cube.
+    """
+    from scape2.likelihood.low_level import noise_likelihood
+
+    prior = polya_prior(fixed.tail_lengths, fixed.tail_weights)
+    prior_lengths = np.asarray(prior.lengths, dtype=np.float64)
+    prior_weights = np.asarray(prior.weights, dtype=np.float64)
+    theta = np.asarray(fixed.theta, dtype=np.float64)
+    g = theta.shape[0]
+    theta_idx = {float(t): j for j, t in enumerate(fixed.theta)}
+    k = len(alpha)
+    if len(beta) != k or len(weights) != k + 1:
+        raise ValueError("alpha, beta, and weights dimensions disagree")
+
+    plan_cache = {}
+    offsets = np.empty(k + 1, dtype=np.int64)
+    offsets[0] = 0
+    indices = []
+    plan_weights = []
+    for c in range(k):
+        b_val = float(beta[c])
+        a_val = float(alpha[c])
+        if a_val not in theta_idx:
+            raise ValueError(f"alpha {a_val} is not on the theta grid")
+        if b_val not in plan_cache:
+            plan_cache[b_val] = _plan(g, b_val, float(fixed.theta_step))
+        idxs, wts = plan_cache[b_val][theta_idx[a_val]]
+        indices.extend(idxs)
+        plan_weights.extend(wts)
+        offsets[c + 1] = len(indices)
+
+    flat_indices = np.asarray(indices, dtype=np.int64)
+    flat_weights = np.asarray(plan_weights, dtype=np.float64)
+    noise_log = float(noise_likelihood(fixed.L, fixed.max_tail, log=True))
+    w_arr = np.asarray(weights, dtype=np.float64)
+    log_weights = np.log(np.maximum(w_arr, np.finfo(np.float64).tiny))
+    tiny = sys.float_info.min
+
+    x, length, r, s, known = _pack_molecules(fixed.molecules)
+    n = x.shape[0]
+    chunk_size = max(128, min(4096, int(chunk_bytes) // max(1, g * 8)))
+    z_out = np.empty((n, k + 1), dtype=np.float64)
+    mu = float(fixed.mu)
+    sigma = float(fixed.sigma)
+
+    with np.errstate(all="ignore"):
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            raw_chunk = fill_raw_likelihoods(
+                x[start:end], length[start:end], r[start:end], s[start:end], known[start:end],
+                theta, mu, sigma, prior_lengths, prior_weights,
+            )
+            loglik_k = smooth_selected_to_log(
+                raw_chunk, offsets, flat_indices, flat_weights, tiny,
+            )
+            joint = np.empty((end - start, k + 1), dtype=np.float64)
+            joint[:, :k] = loglik_k + log_weights[None, :k]
+            joint[:, k] = noise_log + log_weights[k]
+            maxima = np.max(joint, axis=1)
+            shifted = np.exp(joint - maxima[:, None])
+            scales = np.cumsum(shifted, axis=1)[:, -1]
+            z_out[start:end] = shifted / scales[:, None]
+    return z_out
 
 
 def arrays_to_prepared(

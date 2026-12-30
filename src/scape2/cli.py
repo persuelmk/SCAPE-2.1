@@ -17,7 +17,7 @@ import tempfile
 import pysam
 
 from . import __version__
-from .config import DEFAULTS
+from .config import DEFAULTS, validate
 from .prepare import prepare
 from .runner import Inputs, run
 
@@ -111,6 +111,14 @@ def _add_quantify_args(subparser):
                            help="On multi-core, submit long regions first (default)")
     subparser.add_argument("--no-schedule-by-cost", dest="schedule_by_cost", action="store_false",
                            help="Submit regions in file order even on multi-core")
+    subparser.add_argument("--dedup-em", dest="dedup_em_molecules", action="store_true", default=None,
+                           help="Deduplicate identical molecule geometries via lossless weighted EM in summary mode (default)")
+    subparser.add_argument("--no-dedup-em", dest="dedup_em_molecules", action="store_false",
+                           help="Disable geometry deduplication in EM")
+    subparser.add_argument("--max-em-molecules", type=int, default=None,
+                           help="Max unique geometries entering EM in summary mode before subsampling (0 disables; default: 25000)")
+    subparser.add_argument("--max-likelihood-cube-mb", type=float, default=None,
+                           help="Per-region likelihood cube+raw RAM ceiling in MiB in summary mode (0 disables; default: 512)")
     subparser.add_argument("--deeppasta", action="store_true", help="Filter final PAS with DeepPASTA")
     subparser.add_argument("--fasta", type=Path, help="Indexed genome FASTA for DeepPASTA")
     subparser.add_argument("--deeppasta-dir", type=Path, help="Directory containing the predictor, weights and RNAshapes")
@@ -150,8 +158,41 @@ def main(argv=None):
             return 1
     if args.device == "cuda" and args.cores != 1:
         parser().error("--device cuda currently requires --cores 1")
+    overrides = {}
+    if args.options_json:
+        try:
+            overrides = json.loads(args.options_json.read_text())
+            if not isinstance(overrides, dict):
+                raise ValueError("options JSON must contain an object")
+        except (OSError, ValueError) as exc:
+            print(f"scape2: invalid options JSON: {exc}", file=sys.stderr)
+            return 1
+    for name in ("gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
+                 "assignment_mode", "min_posterior", "min_posterior_margin",
+                 "r1_structure_tag", "audit_level", "r1_structure_policy", "r1_orientation",
+                 "stream_regions", "schedule_by_cost", "dedup_em_molecules",
+                 "max_em_molecules", "max_likelihood_cube_mb"):
+        value = getattr(args, name)
+        if value is not None:
+            overrides[name] = value
+    try:
+        options = validate(dict(DEFAULTS, **overrides))
+    except (TypeError, ValueError) as exc:
+        parser().error(str(exc))
+    if options["audit_level"] == "full":
+        incompatible = []
+        if overrides.get("dedup_em_molecules") is True:
+            incompatible.append("--dedup-em")
+        if (overrides.get("max_em_molecules") or 0) > 0:
+            incompatible.append("--max-em-molecules")
+        if (overrides.get("max_likelihood_cube_mb") or 0) > 0:
+            incompatible.append("--max-likelihood-cube-mb")
+        if incompatible:
+            parser().error(
+                f"{', '.join(incompatible)} cannot be combined with --audit-level full "
+                "(full audit retains exact per-molecule traces; use --audit-level summary)"
+            )
     os.environ["SCAPE2_DEVICE"] = args.device
-    options = dict(DEFAULTS)
     if args.bam_paired:
         try:
             detected = celescope_r1_options(args.bam_paired)
@@ -162,26 +203,11 @@ def main(argv=None):
             print(f"scape2: BAM header specifies 3′ STARsolo with R1 clip "
                   f"{detected['r1_known_terminal_clip']} bp; explicit options take precedence",
                   file=sys.stderr)
-            options.update(detected)
+            options = dict(DEFAULTS, **detected)
+            options.update(overrides)
         else:
             print("scape2: no unambiguous 3′ STARsolo R1 profile in BAM header; "
                   "keeping configured R1 settings", file=sys.stderr)
-    if args.options_json:
-        try:
-            overrides = json.loads(args.options_json.read_text())
-            if not isinstance(overrides, dict):
-                raise ValueError("options JSON must contain an object")
-            options.update(overrides)
-        except (OSError, ValueError) as exc:
-            print(f"scape2: invalid options JSON: {exc}", file=sys.stderr)
-            return 1
-    for name in ("gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
-                 "assignment_mode", "min_posterior", "min_posterior_margin",
-                 "r1_structure_tag", "audit_level", "r1_structure_policy", "r1_orientation",
-                 "stream_regions", "schedule_by_cost"):
-        value = getattr(args, name)
-        if value is not None:
-            options[name] = value
     if args.bam_paired:
         if args.bam_r1 is not None:
             parser().error("--bam-r1 cannot be combined with --bam")

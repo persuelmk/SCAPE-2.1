@@ -6,10 +6,17 @@ DEFAULTS = {
     # full: also retain per-iteration log-joint, responsibility, and selection traces.
     "audit_level": "summary",
     "cluster_radius": 50,
+    # Exact geometry deduplication + weighted EM in summary mode (lossless).
+    "dedup_em_molecules": True,
     "direct_mapq": 30,
     "direct_softclip": 2,
     "endpoint_bandwidth": 3.0,
     "gene_tag": "GX",
+    # High-depth OOM guards (summary mode): cap unique geometries entering EM
+    # and cap the per-region likelihood cube in MiB; final E-step still scores
+    # every molecule in bounded-memory chunks.
+    "max_em_molecules": 25000,
+    "max_likelihood_cube_mb": 512,
     "max_r1_reassign_distance": 25,
     "merge_distance": 25,
     "min_direct_support": 3,
@@ -65,4 +72,18 @@ def validate(options):
         raise ValueError("stream_regions must be a boolean")
     if not isinstance(options.get("schedule_by_cost", True), bool):
         raise ValueError("schedule_by_cost must be a boolean")
+    if not isinstance(options.get("dedup_em_molecules", True), bool):
+        raise ValueError("dedup_em_molecules must be a boolean")
+    max_em = options.get("max_em_molecules", 25000)
+    if max_em is not None and (isinstance(max_em, bool) or not isinstance(max_em, int) or max_em < 0):
+        raise ValueError("max_em_molecules must be None or a non-negative integer")
+    max_cube_mb = options.get("max_likelihood_cube_mb", 512)
+    if max_cube_mb is not None and (
+        isinstance(max_cube_mb, bool)
+        or not isinstance(max_cube_mb, (int, float))
+        or max_cube_mb < 0
+        or max_cube_mb != max_cube_mb
+        or max_cube_mb == float("inf")
+    ):
+        raise ValueError("max_likelihood_cube_mb must be None or a finite non-negative number")
     return options
