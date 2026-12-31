@@ -91,3 +91,26 @@ def test_unpaired_single_bam_retains_r2_evidence(tmp_path):
         "options": dict(DEFAULTS, paired_bam_mode=True),
     })
     assert [(row["qname"], row["tier"]) for row in rows] == [("unpaired", "R2-only")]
+
+
+@pytest.mark.parametrize("command", ["run", "quantify"])
+def test_auto_evidence_cli(tmp_path, monkeypatch, capsys, command):
+    modes = []
+
+    def capture(inputs, out, options, cores, seed):
+        modes.append((options["r2_junctions"], options["r1_known_terminal_clip"]))
+        return dict(summary={}, wall_seconds=0)
+
+    monkeypatch.setattr(cli, "run", capture)
+    bam = header_bam(tmp_path / "paired.bam", star_command(87))
+    args = [command, "--regions", "regions.tsv", "--bam", str(bam), "--out", "out"]
+    assert cli.main(args) == 0
+    assert cli.main(args + ["--fasta", "genome.fa"]) == 0
+    assert cli.main(args + ["--fasta", "genome.fa", "--r2-junctions", "seed"]) == 0
+    assert modes == [("off", 87), ("auto", 87), ("seed", 0)]
+    with pytest.raises(SystemExit):
+        cli.main([command, "--help"])
+    help_text = capsys.readouterr().out
+    assert "--fasta" in help_text
+    assert "--r2-junctions" not in help_text
+    assert "--r2-min-" not in help_text

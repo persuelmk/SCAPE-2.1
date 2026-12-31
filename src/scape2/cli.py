@@ -77,7 +77,7 @@ def _add_quantify_args(subparser):
                               help="GENCODE or Ensembl GTF(.gz); auto-extracts 3' terminal-exon regions")
     bam_group = subparser.add_mutually_exclusive_group(required=True)
     bam_group.add_argument("--bam", "--bam-paired", dest="bam_paired", type=Path,
-                           help="Paired-end coordinate-sorted BAM (single-BAM mode)")
+                           help="Indexed coordinate-sorted paired or R2-only BAM")
     bam_group.add_argument("--bam-r2", type=Path, help="Legacy R2 BAM (requires --bam-r1)")
     subparser.add_argument("--bam-r1", type=Path, help="Legacy R1 BAM (used with --bam-r2)")
     subparser.add_argument("--barcodes", type=Path, help="Optional exact CB whitelist")
@@ -120,11 +120,12 @@ def _add_quantify_args(subparser):
     subparser.add_argument("--max-likelihood-cube-mb", type=float, default=None,
                            help="Per-region likelihood cube+raw RAM ceiling in MiB in summary mode (0 disables; default: 512)")
     subparser.add_argument("--deeppasta", action="store_true", help="Filter final PAS with DeepPASTA")
-    subparser.add_argument("--fasta", type=Path, help="Indexed genome FASTA for DeepPASTA or R2 junctions")
-    subparser.add_argument("--r2-junctions", choices=("off", "seed", "adaptive"),
-                           help="Use R2 only: seed EM or also favor replicated endpoints (requires --bam and --fasta)")
-    subparser.add_argument("--r2-min-umis", type=int, help="Minimum junction UMIs per seed (default 1)")
-    subparser.add_argument("--r2-min-cells", type=int, help="Minimum cells per junction seed (default 1)")
+    subparser.add_argument("--fasta", type=Path,
+                           help="Indexed genome FASTA for automatic R2 junction detection and DeepPASTA")
+    # Keep v0.2.0 command lines valid.
+    subparser.add_argument("--r2-junctions", choices=("off", "seed", "adaptive"), help=argparse.SUPPRESS)
+    subparser.add_argument("--r2-min-umis", type=int, help=argparse.SUPPRESS)
+    subparser.add_argument("--r2-min-cells", type=int, help=argparse.SUPPRESS)
     subparser.add_argument("--deeppasta-dir", type=Path, help="Directory containing the predictor, weights and RNAshapes")
     subparser.add_argument("--deeppasta-python", help="Python executable for the DeepPASTA environment")
     subparser.add_argument("--deeppasta-species", choices=("Mouse", "Human"))
@@ -171,6 +172,8 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(f"scape2: invalid options JSON: {exc}", file=sys.stderr)
             return 1
+    if args.bam_paired and args.fasta and args.r2_junctions is None:
+        overrides.setdefault("r2_junctions", "auto")
     if args.fasta and (args.r2_junctions or overrides.get("r2_junctions", "off")) != "off":
         overrides["r2_junction_fasta"] = str(args.fasta.resolve())
     for name in ("r2_junctions", "r2_min_umis", "r2_min_cells", "gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
@@ -201,7 +204,7 @@ def main(argv=None):
                 "(full audit retains exact per-molecule traces; use --audit-level summary)"
             )
     os.environ["SCAPE2_DEVICE"] = args.device
-    if options["r2_junctions"] != "off":
+    if options["r2_junctions"] in ("seed", "adaptive"):
         print(f"scape2: R2-only junction mode {options['r2_junctions']}, R1 disabled", file=sys.stderr)
     elif args.bam_paired:
         try:
@@ -209,13 +212,16 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(f"scape2: could not inspect BAM header: {exc}", file=sys.stderr)
             return 1
+        if options["r2_junctions"] == "auto":
+            print("scape2: automatic PAS evidence per region: R1, R2 junctions, then fragment EM",
+                  file=sys.stderr)
         if detected:
             print(f"scape2: BAM header specifies 3′ STARsolo with R1 clip "
                   f"{detected['r1_known_terminal_clip']} bp; explicit options take precedence",
                   file=sys.stderr)
             options = dict(DEFAULTS, **detected)
             options.update(overrides)
-        else:
+        elif options["r2_junctions"] != "auto":
             print("scape2: no unambiguous 3′ STARsolo R1 profile in BAM header; "
                   "keeping configured R1 settings", file=sys.stderr)
     if args.bam_paired:

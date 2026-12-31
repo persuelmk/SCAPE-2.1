@@ -58,7 +58,7 @@ DEFAULTS = {
 
 def validate(options):
     mode = options.get("r2_junctions", "off")
-    if mode not in ("off", "seed", "adaptive"):
+    if mode not in ("off", "auto", "seed", "adaptive"):
         raise ValueError("invalid R2 junction mode")
     for key in ("r2_min_umis", "r2_min_cells"):
         value = options.get(key, 1)

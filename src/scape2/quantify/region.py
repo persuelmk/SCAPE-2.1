@@ -56,12 +56,13 @@ def read_evidence(case):
             if read.mapping_quality<o['r2_min_mapq'] or not strand_matches(read.flag,strand):continue
             r2names[read.query_name].append(read)
     ext=o['r1_fetch_extension']
-    use_junctions = o.get('r2_junctions', 'off') != 'off'
-    if not use_junctions:
+    mode = o.get('r2_junctions', 'off')
+    if mode in ('off', 'auto'):
         with pysam.AlignmentFile(case['bam_r1'],'rb',check_sq=False) as bam:
             for read in bam.fetch(chrom,max(0,left-1-ext),right+ext):
                 if o.get('paired_bam_mode') and (not read.is_read1 or read.is_read2):continue
                 if not read.is_unmapped:r1names[read.query_name].append(read)
+    use_junctions = mode != 'off'
     molecules=defaultdict(list);reads=[];relations=[]
     fasta = pysam.FastaFile(o['r2_junction_fasta']) if use_junctions else nullcontext()
     with fasta as reference:
@@ -195,7 +196,10 @@ def infer_region(case):
     alpha=[(s['position']-left+1 if strand=='+' else right-s['position']+1)+150 for s in seeds]
     junction_seeds = []
     seed_weights = [s['endpoint_umi_support'] for s in seeds]
-    if o.get('r2_junctions', 'off') != 'off':
+    mode = o.get('r2_junctions', 'off')
+    if mode == 'auto':
+        mode = 'off' if any(r['tier'] != 'R2-only' for r in rows) else 'adaptive'
+    if mode != 'off':
         junction_seeds = candidate_seeds(rows, o['min_pa_gap'], o['n_max_apa'],
                                          o['r2_min_umis'], o['r2_min_cells'])
         for pos, support in junction_seeds:
@@ -211,7 +215,7 @@ def infer_region(case):
     for r in frame:r['r2_start_model']=r['r2_start']+150;r['pa_site_model']=r['pa_site']+150
     length=max(int(max(r['r2_start_model'] for r in frame)+max(r['r2_len'] for r in frame)+50),right-left+1+300,1000);minimum=min(r['r2_len'] for r in frame)
     all_molecules=[dict(id=r['qname'],x=int(r['r2_start_model']),l=int(r['r2_len']),r=float(r['r1_len']),s=float(r['polya_len']),known_pa=float(r['pa_site_model'])) for r in frame]
-    if o.get('r2_junctions') == 'adaptive':
+    if mode == 'adaptive':
         for molecule, row in zip(all_molecules, frame):
             pos = row['r2_junction']
             if pos is not None and any(n >= 2 and abs(pos-center) <= 8 for center, n in junction_seeds):

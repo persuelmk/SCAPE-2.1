@@ -62,7 +62,8 @@ Supports both **GENCODE** (`gene_type`/`transcript_type`, `chr`-prefixed, `lncRN
 ```bash
 scape2 run \
   --gtf /path/to/annotation.gtf.gz \
-  --bam paired.sorted.bam \
+  --bam reads.sorted.bam \
+  --fasta genome.fa \
   --out ./outdir \
   --cores 8
 ```
@@ -73,7 +74,8 @@ scape2 run \
 
 ```bash
 scape2 prepare --gtf annotation.gtf.gz --out regions.tsv
-scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --cores 8
+scape2 quantify --regions regions.tsv --bam reads.sorted.bam \
+  --fasta genome.fa --out ./outdir --cores 8
 ```
 
 ### Input & Options Notes
@@ -86,28 +88,19 @@ scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --c
 - **Execution & memory defaults**: CPU multi-core (`--device cpu --cores N`), `--audit-level summary`, `--stream-regions`, and `--schedule-by-cost` are all enabled by default. Use `--audit-level full` only when debugging EM/selection traces.
 - **Main outputs**: `pas_candidates.tsv`, `pas_quantification.tsv`, `cell_pas_counts.tsv.gz`, `pasite.csv.gz`, `molecule_assignments.tsv.gz`, `read_pas_assignments.tsv.gz`, `region_qc.tsv`, `r1_seed_audit.tsv`, `run_summary.json`, `run_record.json`, `region_timing.json` (plus `prepared_regions.tsv` when using `--gtf`).
 
-## R2-only junction evidence (v0.2.0)
+## Automatic PAS evidence
 
-Use an indexed, coordinate-sorted BAM and a matching indexed genome FASTA.
-The following command enables single-UMI candidates and a soft positional
-preference for replicated junctions.
+Use an indexed, coordinate-sorted BAM and an indexed genome FASTA from the same assembly.
+Both `run` and `quantify` select evidence for each region when given `--bam` and `--fasta`.
+Regions with usable R1 evidence follow the existing R1 workflow. Other regions use R2
+poly(A) junctions. A single UMI can propose a candidate. Two or more independent UMIs
+within 8 bp of a selected candidate add a soft positional preference during EM.
+Regions without eligible junctions use fragment EM. The usual final support filters apply.
+Omitting the FASTA retains the original R1 and fragment workflow.
 
-```bash
-scape2 run --regions regions.tsv --bam reads.bam --fasta genome.fa \
-  --r2-junctions adaptive --r2-min-umis 1 --r2-min-cells 1 \
-  --cores 4 --out out_r2
-```
-
-- `off` (default) preserves the existing R1/R2 workflow.
-- `seed` uses R2 junctions to initialize EM. A single UMI can propose a site.
-- `adaptive` also weights each contributing molecule once when its endpoint
-  lies within 8 bp of a selected seed supported by at least two UMIs. For
-  distance d in bp from that endpoint to the model position, the PAS likelihood
-  multiplier is 0.1 + 9.9 exp(−0.5 (d / 5)²). This experimental score permits
-  competing positions. The model retains its 9 bp grid.
-- Both enabled modes use only R2 or unpaired alignments from `--bam`. Set
-  `--r2-min-umis 3 --r2-min-cells 2` for more conservative seeding.
-  The usual final PAS filters, including the five-UMI default, still apply.
+The positional multiplier is 0.1 + 9.9 exp(−0.5 (d / 5)²) for distance d in bp
+between a contributing endpoint and a model position. The model uses a 9 bp grid.
+Legacy v0.2.0 command-line overrides remain supported.
 
 Junction reads require NH=1 and a transcript-oriented 3′ soft clip of at least
 5 bases with at least 80% A and 4 A in the first 5 bases. These checks run
