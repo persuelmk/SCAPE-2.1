@@ -12,6 +12,7 @@ import math
 import sys
 
 import numpy as np
+from scape2.evidence.r2_junction import apply_endpoint_factor
 from numba import njit
 
 from scape2.likelihood.low_level import polya_prior
@@ -265,6 +266,7 @@ def prepare_likelihood_arrays(fixed) -> tuple[np.ndarray, np.ndarray, float]:
         offsets, idxs, wts = _geometry_csr(g, float(beta), float(fixed.theta_step))
         smooth_raw_to_log_into(raw, offsets, idxs, wts, tiny, cube[b])
     noise = noise_likelihood(fixed.L, fixed.max_tail, log=True)
+    apply_endpoint_factor(cube, fixed.molecules, fixed.theta)
     return np.ascontiguousarray(raw), np.ascontiguousarray(cube), float(noise)
 
 
@@ -368,6 +370,7 @@ def score_selected_components_chunked(
             loglik_k = smooth_selected_to_log(
                 raw_chunk, offsets, flat_indices, flat_weights, tiny,
             )
+            apply_endpoint_factor(loglik_k, fixed.molecules[start:end], alpha)
             joint = np.empty((end - start, k + 1), dtype=np.float64)
             joint[:, :k] = loglik_k + log_weights[None, :k]
             joint[:, k] = noise_log + log_weights[k]

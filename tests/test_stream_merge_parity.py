@@ -896,6 +896,14 @@ summary = write_outputs_from_shards(
 elapsed = time.perf_counter() - t0
 ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 peak_mb = ru / (1024.0 * 1024.0) if sys.platform == "darwin" else ru / 1024.0
+# Linux ru_maxrss can retain the pre-exec pytest parent's resident set.
+# VmHWM measures the peak for the current address space only.
+status = Path("/proc/self/status")
+if sys.platform.startswith("linux") and status.is_file():
+    for line in status.read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            peak_mb = int(line.split()[1]) / 1024.0
+            break
 print(json.dumps({{"summary": summary, "peak_mb": peak_mb, "elapsed": elapsed}}))
 """
     proc = _run_child(child_code, json.dumps([str(p) for p in paths]), out_dir)

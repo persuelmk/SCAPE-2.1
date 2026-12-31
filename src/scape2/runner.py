@@ -87,6 +87,9 @@ def fingerprint(inputs, options, regions):
         "regions": regions,
         "schema": 1,
     }
+    if options.get("r2_junctions", "off") != "off":
+        fasta = options["r2_junction_fasta"]
+        payload["junction_reference"] = [identity(fasta), identity(str(fasta) + ".fai")]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(), payload
 
 
@@ -224,6 +227,19 @@ def run(inputs, outdir, options, cores=1, seed=0):
         raise ValueError("cores must be positive")
     options = validate(dict(options))
     regions = load_regions(inputs.regions)
+    if options.get("r2_junctions", "off") != "off":
+        import pysam
+        if not options.get("paired_bam_mode"):
+            raise ValueError("R2 junctions require single-BAM mode")
+        fasta = options["r2_junction_fasta"]
+        if not Path(str(fasta) + ".fai").is_file():
+            raise ValueError("R2 junctions require an indexed FASTA (.fai)")
+        with pysam.FastaFile(str(fasta)) as reference, pysam.AlignmentFile(str(inputs.bam_r2), "rb") as bam:
+            for chrom in {region.split("\t")[0] for region in regions}:
+                if chrom not in reference.references or chrom not in bam.references:
+                    raise ValueError(f"Missing BAM or FASTA contig: {chrom}")
+                if reference.get_reference_length(chrom) != bam.get_reference_length(chrom):
+                    raise ValueError(f"BAM and FASTA contig lengths differ: {chrom}")
     allowed_barcodes = load_barcodes(inputs.barcodes)
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=False)

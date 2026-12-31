@@ -8,6 +8,7 @@ import math
 import os
 
 import numpy as np
+from scape2.evidence.r2_junction import apply_endpoint_factor
 
 from scape2.likelihood.low_level import (fragment_likelihood, known_pa_likelihood,
                                         polya_prior, noise_likelihood)
@@ -32,6 +33,7 @@ class Molecule:
     r: float | None
     s: float | None
     known_pa: float | None
+    r2_junction: float | None = None
 
 
 @dataclass(frozen=True)
@@ -209,7 +211,10 @@ def prepare_likelihoods_python(fixed: FixedInputs) -> PreparedLikelihoods:
         raw.append(row)
     raw = tuple(raw)
     cube = tuple(smooth(raw, b, fixed.theta_step) for b in fixed.beta_grid)
-    return _attach_cube_array(raw, cube, noise_likelihood(fixed.L, fixed.max_tail, log=True))
+    cube = np.asarray(cube)
+    apply_endpoint_factor(cube, fixed.molecules, fixed.theta)
+    return _attach_cube_array(raw, tuple(tuple(map(tuple, block)) for block in cube),
+                              noise_likelihood(fixed.L, fixed.max_tail, log=True))
 
 
 def prepare_likelihoods(

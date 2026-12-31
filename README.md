@@ -86,6 +86,40 @@ scape2 quantify --regions regions.tsv --bam paired.sorted.bam --out ./outdir --c
 - **Execution & memory defaults**: CPU multi-core (`--device cpu --cores N`), `--audit-level summary`, `--stream-regions`, and `--schedule-by-cost` are all enabled by default. Use `--audit-level full` only when debugging EM/selection traces.
 - **Main outputs**: `pas_candidates.tsv`, `pas_quantification.tsv`, `cell_pas_counts.tsv.gz`, `pasite.csv.gz`, `molecule_assignments.tsv.gz`, `read_pas_assignments.tsv.gz`, `region_qc.tsv`, `r1_seed_audit.tsv`, `run_summary.json`, `run_record.json`, `region_timing.json` (plus `prepared_regions.tsv` when using `--gtf`).
 
+## R2-only junction evidence (v0.2.0)
+
+Use an indexed, coordinate-sorted BAM and a matching indexed genome FASTA.
+The following command enables single-UMI candidates and a soft positional
+preference for replicated junctions.
+
+```bash
+scape2 run --regions regions.tsv --bam reads.bam --fasta genome.fa \
+  --r2-junctions adaptive --r2-min-umis 1 --r2-min-cells 1 \
+  --cores 4 --out out_r2
+```
+
+- `off` (default) preserves the existing R1/R2 workflow.
+- `seed` uses R2 junctions to initialize EM. A single UMI can propose a site.
+- `adaptive` also weights each contributing molecule once when its endpoint
+  lies within 8 bp of a selected seed supported by at least two UMIs. For
+  distance d in bp from that endpoint to the model position, the PAS likelihood
+  multiplier is 0.1 + 9.9 exp(−0.5 (d / 5)²). This experimental score permits
+  competing positions. The model retains its 9 bp grid.
+- Both enabled modes use only R2 or unpaired alignments from `--bam`. Set
+  `--r2-min-umis 3 --r2-min-cells 2` for more conservative seeding.
+  The usual final PAS filters, including the five-UMI default, still apply.
+
+Junction reads require NH=1 and a transcript-oriented 3′ soft clip of at least
+5 bases with at least 80% A and 4 A in the first 5 bases. These checks run
+before and after extending the exact reference match. The downstream 20 bases
+must contain fewer than 12 A and no run of six A. At least two of the first
+five tail bases must disagree with the reference. Preserve soft clips and NH
+when aligning. Reads without accepted junctions still contribute fragment
+evidence. Endpoints spanning more than 8 bp within one cell/gene/UMI are
+excluded from seeding. The read and molecule assignment tables include
+`r2_junction` (1-based genomic coordinate, empty for missing evidence).
+The output source remains `R2-novel` for R2 calls.
+
 ## Optional DeepPASTA filter
 
 Install SCAPE2 as above. DeepPASTA runs in a separate Python environment

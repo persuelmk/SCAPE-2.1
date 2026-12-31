@@ -1,6 +1,9 @@
 """SCAPE2 defaults and validation (with LRIAPA-style R1 local assignment & minor-peak filtering)."""
 
 DEFAULTS = {
+    "r2_junctions": "off",
+    "r2_min_umis": 1,
+    "r2_min_cells": 1,
     "assignment_mode": "high-confidence",
     # summary: keep final state / BIC / ELBO scalars / production QC only.
     # full: also retain per-iteration log-joint, responsibility, and selection traces.
@@ -54,6 +57,15 @@ DEFAULTS = {
 
 
 def validate(options):
+    mode = options.get("r2_junctions", "off")
+    if mode not in ("off", "seed", "adaptive"):
+        raise ValueError("invalid R2 junction mode")
+    for key in ("r2_min_umis", "r2_min_cells"):
+        value = options.get(key, 1)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    if mode != "off" and not options.get("r2_junction_fasta"):
+        raise ValueError("--r2-junctions requires --fasta")
     if options["n_min_apa"] < 1 or options["n_max_apa"] < options["n_min_apa"]:
         raise ValueError("require 1 <= n_min_apa <= n_max_apa")
     if options["min_reads"] < 0:

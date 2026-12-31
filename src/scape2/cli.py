@@ -120,7 +120,11 @@ def _add_quantify_args(subparser):
     subparser.add_argument("--max-likelihood-cube-mb", type=float, default=None,
                            help="Per-region likelihood cube+raw RAM ceiling in MiB in summary mode (0 disables; default: 512)")
     subparser.add_argument("--deeppasta", action="store_true", help="Filter final PAS with DeepPASTA")
-    subparser.add_argument("--fasta", type=Path, help="Indexed genome FASTA for DeepPASTA")
+    subparser.add_argument("--fasta", type=Path, help="Indexed genome FASTA for DeepPASTA or R2 junctions")
+    subparser.add_argument("--r2-junctions", choices=("off", "seed", "adaptive"),
+                           help="Use R2 only: seed EM or also favor replicated endpoints (requires --bam and --fasta)")
+    subparser.add_argument("--r2-min-umis", type=int, help="Minimum junction UMIs per seed (default 1)")
+    subparser.add_argument("--r2-min-cells", type=int, help="Minimum cells per junction seed (default 1)")
     subparser.add_argument("--deeppasta-dir", type=Path, help="Directory containing the predictor, weights and RNAshapes")
     subparser.add_argument("--deeppasta-python", help="Python executable for the DeepPASTA environment")
     subparser.add_argument("--deeppasta-species", choices=("Mouse", "Human"))
@@ -167,7 +171,9 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(f"scape2: invalid options JSON: {exc}", file=sys.stderr)
             return 1
-    for name in ("gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
+    if args.fasta and (args.r2_junctions or overrides.get("r2_junctions", "off")) != "off":
+        overrides["r2_junction_fasta"] = str(args.fasta.resolve())
+    for name in ("r2_junctions", "r2_min_umis", "r2_min_cells", "gene_tag", "n_min_apa", "n_max_apa", "min_reads", "min_pa_gap",
                  "assignment_mode", "min_posterior", "min_posterior_margin",
                  "r1_structure_tag", "audit_level", "r1_structure_policy", "r1_orientation",
                  "stream_regions", "schedule_by_cost", "dedup_em_molecules",
@@ -179,6 +185,8 @@ def main(argv=None):
         options = validate(dict(DEFAULTS, **overrides))
     except (TypeError, ValueError) as exc:
         parser().error(str(exc))
+    if options["r2_junctions"] != "off" and not args.bam_paired:
+        parser().error("--r2-junctions requires --bam")
     if options["audit_level"] == "full":
         incompatible = []
         if overrides.get("dedup_em_molecules") is True:
@@ -193,7 +201,9 @@ def main(argv=None):
                 "(full audit retains exact per-molecule traces; use --audit-level summary)"
             )
     os.environ["SCAPE2_DEVICE"] = args.device
-    if args.bam_paired:
+    if options["r2_junctions"] != "off":
+        print(f"scape2: R2-only junction mode {options['r2_junctions']}, R1 disabled", file=sys.stderr)
+    elif args.bam_paired:
         try:
             detected = celescope_r1_options(args.bam_paired)
         except (OSError, ValueError) as exc:

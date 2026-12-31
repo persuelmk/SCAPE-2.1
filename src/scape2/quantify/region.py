@@ -1,5 +1,7 @@
 """Region inference and per-molecule membership; no cell/PAS aggregation."""
 from collections import defaultdict,Counter
+from contextlib import nullcontext
+from scape2.evidence.r2_junction import junction, molecule_endpoint, candidate_seeds
 import copy,math,zlib
 import numpy as np
 import pysam
@@ -54,36 +56,46 @@ def read_evidence(case):
             if read.mapping_quality<o['r2_min_mapq'] or not strand_matches(read.flag,strand):continue
             r2names[read.query_name].append(read)
     ext=o['r1_fetch_extension']
-    with pysam.AlignmentFile(case['bam_r1'],'rb',check_sq=False) as bam:
-        for read in bam.fetch(chrom,max(0,left-1-ext),right+ext):
-            if o.get('paired_bam_mode') and (not read.is_read1 or read.is_read2):continue
-            if not read.is_unmapped:r1names[read.query_name].append(read)
+    use_junctions = o.get('r2_junctions', 'off') != 'off'
+    if not use_junctions:
+        with pysam.AlignmentFile(case['bam_r1'],'rb',check_sq=False) as bam:
+            for read in bam.fetch(chrom,max(0,left-1-ext),right+ext):
+                if o.get('paired_bam_mode') and (not read.is_read1 or read.is_read2):continue
+                if not read.is_unmapped:r1names[read.query_name].append(read)
     molecules=defaultdict(list);reads=[];relations=[]
-    for name,records in r2names.items():
-        r2=primary(records,o['r2_min_mapq'])
-        if r2 is None:continue
-        cb,umi=tag(r2,cbtag),tag(r2,umitag)
-        if not cb or not umi:continue
-        if allowed_barcodes is not None and cb not in allowed_barcodes:continue
-        gene=tag(r2,o['gene_tag'])
-        if o.get('require_valid_bam_identity') and not all(identity_present(x) for x in (cb,umi,gene)):
-            continue
-        gene=gene or region;key=(cb,gene,umi)
-        anchor=legacy_anchor(r2.reference_start,r2.reference_end,r2.cigartuples,r2.is_reverse)
-        if strand=='+' and anchor>right or strand=='-' and anchor<left:continue
-        start=anchor-left+1 if strand=='+' else right-anchor+1
-        direct=clip=None;level='R2-only';relation='missing';structure='missing';r1=primary(r1names.get(name,[]))
-        if r1 is not None:
-            structure=tag(r1,o['r1_structure_tag']) or 'missing';relation='same' if ('-' if r1.is_reverse else '+')==strand else 'opposite';relations.append(relation)
-            direct,clip=endpoint(r1,o.get('r1_known_terminal_clip',0));level=tier(r1,clip,o)
-            if o['r1_orientation']!='ignore' and relation!=o['r1_orientation']:level='R2-only'
-        try:tail=len(r2.get_tag('DT'))
-        except KeyError:tail=math.nan
-        relative=math.nan if direct is None else direct-left+1 if strand=='+' else right-direct+1
-        if direct is not None and (relative<1 or relative>right-left+1+ext):level='R2-only';relative=math.nan
-        item=dict(qname=name,cb=cb,umi=umi,gene=gene,r2_start=start,r2_len=r2.query_alignment_length or 0,r2_mapq=int(r2.mapping_quality),r1_mapq=int(r1.mapping_quality) if r1 is not None else -1,endpoint_clip=clip,r1_len=0,polya_len=tail,pa_site=relative if level!='R2-only' else math.nan,direct_pas=direct,tier=level,relation=relation,r1_structure_status=structure)
-        reads.append(dict(item,region=region,molecule_key=key));molecules[key].append(item)
+    fasta = pysam.FastaFile(o['r2_junction_fasta']) if use_junctions else nullcontext()
+    with fasta as reference:
+        for name,records in r2names.items():
+            r2=primary(records,o['r2_min_mapq'])
+            if r2 is None:continue
+            cb,umi=tag(r2,cbtag),tag(r2,umitag)
+            if not cb or not umi:continue
+            if allowed_barcodes is not None and cb not in allowed_barcodes:continue
+            gene=tag(r2,o['gene_tag'])
+            if o.get('require_valid_bam_identity') and not all(identity_present(x) for x in (cb,umi,gene)):
+                continue
+            gene=gene or region;key=(cb,gene,umi)
+            anchor=legacy_anchor(r2.reference_start,r2.reference_end,r2.cigartuples,r2.is_reverse)
+            if strand=='+' and anchor>right or strand=='-' and anchor<left:continue
+            start=anchor-left+1 if strand=='+' else right-anchor+1
+            direct=clip=None;level='R2-only';relation='missing';structure='missing';r1=primary(r1names.get(name,[]))
+            if r1 is not None:
+                structure=tag(r1,o['r1_structure_tag']) or 'missing';relation='same' if ('-' if r1.is_reverse else '+')==strand else 'opposite';relations.append(relation)
+                direct,clip=endpoint(r1,o.get('r1_known_terminal_clip',0));level=tier(r1,clip,o)
+                if o['r1_orientation']!='ignore' and relation!=o['r1_orientation']:level='R2-only'
+            try:tail=len(r2.get_tag('DT'))
+            except KeyError:tail=math.nan
+            relative=math.nan if direct is None else direct-left+1 if strand=='+' else right-direct+1
+            if direct is not None and (relative<1 or relative>right-left+1+ext):level='R2-only';relative=math.nan
+            item=dict(qname=name,cb=cb,umi=umi,gene=gene,r2_start=start,r2_len=r2.query_alignment_length or 0,r2_mapq=int(r2.mapping_quality),r1_mapq=int(r1.mapping_quality) if r1 is not None else -1,endpoint_clip=clip,r1_len=0,polya_len=tail,pa_site=relative if level!='R2-only' else math.nan,direct_pas=direct,tier=level,relation=relation,r1_structure_status=structure)
+            if use_junctions:
+                item['r2_junction'] = junction(r2, reference, left, right)
+            reads.append(dict(item,region=region,molecule_key=key));molecules[key].append(item)
     rows=[representative(molecules[key]) for key in sorted(molecules)]
+    if use_junctions:
+        for row in rows:
+            key = (row['cb'], row['gene'], row['umi'])
+            row['r2_junction'] = molecule_endpoint(molecules[key])
     return rows,reads,relations
 
 def _present(value):return value is not None and not (isinstance(value,float) and math.isnan(value))
@@ -109,6 +121,7 @@ def _deduplicate_molecules(molecules):
             _canon_geom(m['r']),
             _canon_geom(m['s']),
             _canon_geom(m['known_pa']),
+            _canon_geom(m.get('r2_junction')),
         )
         idx = index_by_key.get(key)
         if idx is None:
@@ -180,6 +193,16 @@ def infer_region(case):
         s['protected']=s['endpoint_fraction']>=o.get('min_protected_r1_fraction',.2) and s['endpoint_cell_fraction']>=o.get('min_protected_r1_cell_fraction',.2)
     audit['seeds']=copy.deepcopy(seeds);protected=[s for s in seeds if s['protected']]
     alpha=[(s['position']-left+1 if strand=='+' else right-s['position']+1)+150 for s in seeds]
+    junction_seeds = []
+    seed_weights = [s['endpoint_umi_support'] for s in seeds]
+    if o.get('r2_junctions', 'off') != 'off':
+        junction_seeds = candidate_seeds(rows, o['min_pa_gap'], o['n_max_apa'],
+                                         o['r2_min_umis'], o['r2_min_cells'])
+        for pos, support in junction_seeds:
+            alpha.append((pos-left+1 if strand=='+' else right-pos+1)+150)
+            seed_weights.append(support)
+        if strand == '-':
+            seed_weights.reverse()
     frame=copy.deepcopy(rows)
     # Preserve pandas' numeric missing-value representation at the native frame boundary.
     for field in ('direct_pas','endpoint_clip'):
@@ -188,8 +211,13 @@ def infer_region(case):
     for r in frame:r['r2_start_model']=r['r2_start']+150;r['pa_site_model']=r['pa_site']+150
     length=max(int(max(r['r2_start_model'] for r in frame)+max(r['r2_len'] for r in frame)+50),right-left+1+300,1000);minimum=min(r['r2_len'] for r in frame)
     all_molecules=[dict(id=r['qname'],x=int(r['r2_start_model']),l=int(r['r2_len']),r=float(r['r1_len']),s=float(r['polya_len']),known_pa=float(r['pa_site_model'])) for r in frame]
+    if o.get('r2_junctions') == 'adaptive':
+        for molecule, row in zip(all_molecules, frame):
+            pos = row['r2_junction']
+            if pos is not None and any(n >= 2 and abs(pos-center) <= 8 for center, n in junction_seeds):
+                molecule['r2_junction'] = (pos-left+1 if strand=='+' else right-pos+1)+150
     base_fixed=dict(molecules=all_molecules,theta=list(range(int(minimum),length,9)),beta_grid=list(np.arange(9.,73.,9.)),theta_step=9.,min_theta=float(min(minimum,min(alpha)) if alpha else minimum),L=float(length),mu=300.,sigma=50.,max_tail=150.,tail_lengths=case['la_dis_arr'],tail_weights=case['pmf_la_dis_arr'],protected=None)
-    cfg=dict(min_k=o['n_min_apa'],max_k=max(o['n_max_apa'],len(alpha)),min_pa_gap=o['min_pa_gap'],min_ws=.01,seeds=alpha,seed_weights=[s['endpoint_umi_support'] for s in seeds],competitive=True)
+    cfg=dict(min_k=o['n_min_apa'],max_k=max(o['n_max_apa'],len(alpha)),min_pa_gap=o['min_pa_gap'],min_ws=.01,seeds=alpha,seed_weights=seed_weights,competitive=True)
 
     use_dedup=(audit_level!='full') and bool(o.get('dedup_em_molecules',True))
     cap=None if audit_level=='full' else _effective_em_cap(o,len(base_fixed['beta_grid']),len(base_fixed['theta']))
